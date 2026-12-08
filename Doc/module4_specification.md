@@ -69,13 +69,13 @@ Tiếng Việt là ngôn ngữ đơn lập, ranh giới từ không trùng với
 *   **Dual Task Heads (Phân nhánh đầu ra song song):**
     *   *Intent Head:* Lấy vector trạng thái ẩn tại vị trí token đầu câu `[CLS]` (mang thông tin ngữ nghĩa toàn diện của cả câu) đưa qua một lớp tuyến tính (Linear Layer) + hàm kích hoạt **Softmax** để phân phối xác suất trên 6 nhóm ý định cốt lõi cuộc họp.
     *   *Slot Head:* Lấy chuỗi vector trạng thái ẩn tại tất cả các token từ $\mathbf{h}_1$ đến $\mathbf{h}_N$ đưa qua lớp tuyến tính Sequence Tagging Layer để dự đoán xác suất gán nhãn thực thể tương ứng theo sơ đồ mã hóa **BIO (Begin, Inside, Outside)** (ví dụ: `B-PER`, `I-PER`, `B-TASK`, `I-TASK`).
-*   **Tối ưu hóa thực thi:** Toàn bộ kiến trúc PhoBERT-Joint được chuyển đổi sang định dạng **ONNX int8 quantized**, thực thi qua thư viện `onnxruntime` trên CPU với tập lệnh AVX2, giúp giảm kích thước mô hình xuống chỉ còn **~115 MB** và đảm bảo tốc độ chạy cực nhanh ($\le 35\text{ms}$).
+*   **Tối ưu hóa thực thi:** Toàn bộ kiến trúc PhoBERT-Joint (`train_module4_phobert_joint.py`, fine-tune 8 epochs trên 3.000 mẫu có phủ đầy đủ `B-TOOL`/`I-TOOL`, checkpoint tốt nhất tại Epoch 6 đạt `IntentAcc=100%`, `SlotAcc=97.55%`, `EntityBIOAcc=95.27%`) được chuyển đổi sang định dạng **ONNX int8 quantized** (`models/phobert_joint_meeting_nlu.onnx`, kích thước thực tế **$128.99\text{ MB}$**), kết hợp bộ mã hóa thuần Python `PhoBERTBPETokenizer` (`vocab.txt` + `bpe.codes`) và thực thi qua `onnxruntime` CPU AVX2 với độ trễ trung bình thực đo **$10.614\text{ ms}$** ($\le 35\text{ ms}$, 0 MB VRAM).
 
-#### 2.3. Tầng 3: Slot Canonicalization & Schema Normalizer (Bộ Chuẩn hóa Thực thể & Định dạng Payload)
-Nhận đầu ra thô gồm chuỗi thực thể đã được gán nhãn BIO và nhãn ý định, Tầng 3 có nhiệm vụ làm sạch, gom cụm và chuẩn hóa thông tin:
-*   **Ghép chuỗi BIO (Slot Assembly):** Kết hợp các token có nhãn liên tiếp thành thực thể hoàn chỉnh (ví dụ: `B-TASK: kiểm_tra`, `I-TASK: API` $\rightarrow$ `Task_Description: "kiểm tra API"`).
-*   **Chuẩn hóa thời gian tương đối (Temporal Canonicalization):** Nhận diện các cụm từ chỉ thời gian không tuyệt đối (như *"trước 5h chiều nay"*, *"10 phút nữa"*) và sử dụng logic lập trình thời gian kết hợp giờ hệ thống hiện tại để quy đổi thành định dạng thời gian tuyệt đối chuẩn **ISO-8601** (ví dụ: `2026-09-06T17:00:00`).
-*   **Kiểm tra tính hợp lệ & Đóng gói Payload:** Áp dụng bộ lọc Schema Validator để tạo ra tệp tin JSON Payload đồng bộ tuyệt đối với đặc tả thiết kế hệ thống.
+#### 2.3. Tầng 3: Slot Canonicalization, Noise Gate & Schema Normalizer (Bộ Chuẩn hóa Thực thể & Định dạng Payload)
+Nhận đầu ra thô gồm chuỗi thực thể đã được gán nhãn BIO và nhãn ý định (`INTENT_TEMPERATURE=1.0`, `SLOT_O_PRIOR_BIAS=0.0`), Tầng 3 có nhiệm vụ làm sạch, gom cụm và chuẩn hóa thông tin:
+*   **Ghép chuỗi BIO & Hậu kiểm thực thể (`PER`, `TASK`, `TIME`, `TOPIC`, `TOOL`):** Kết hợp các token có nhãn liên tiếp thành thực thể hoàn chỉnh, nhận diện mã định danh người nói (`Speaker_1/2/3`), chặn danh từ sự vật (`dự án`, `nhiệm vụ`, …) bị bắt nhầm làm `PER`, lọc whitelist `TOOL` hợp lệ và tách sạch ranh giới `TOPIC` trước `trên <TOOL>`.
+*   **Chuẩn hóa thời gian tương đối (Temporal Canonicalization):** Nhận diện các cụm từ chỉ thời gian tiếng Việt (như *"trước 5h chiều nay"*, *"15 phút nữa"*, *"ngày mai"*, *"đầu/giữa/cuối tháng mười hai năm nay"*) và quy đổi thành định dạng thời gian tuyệt đối chuẩn **ISO-8601** (`Absolute_Deadline`, ví dụ: `2026-12-01T09:00:00`).
+*   **Điều hướng thông minh (`route_to_ai_brain`):** Tự động đặt `route_to_ai_brain=False` đối với các câu nhiễu/từ đệm vô nghĩa để chặn chuỗi suy luận LLM thừa ở Module 6, đồng thời giữ nguyên phản hồi ngắn cho xã giao có nghĩa.
 
 ---
 
@@ -161,8 +161,8 @@ Dưới đây là bảng phân tích đối so sánh định lượng giữa 5 p
 | :--- | :--- | :--- |
 | **Core NLU Architecture** | **PhoBERT-Joint (Pretrained PhoBERT-base-v2 + Dual Task Heads)** | Fine-tune đồng thời hai bài toán phân loại ý định và gán nhãn thực thể trên tập dữ liệu ngữ cảnh cuộc họp tiếng Việt. |
 | **Execution Provider** | **ONNX Runtime (CPU Execution Provider - AVX2)** | Cưỡng bức chạy hoàn toàn trên CPU thông qua tập lệnh AVX2, không chiếm dụng bộ nhớ đồ họa (**0 MB VRAM**). |
-| **Inference Latency** | **$\le 35\text{ ms} - 45\text{ms}$** trên 1 core CPU | Phân tích ngữ nghĩa siêu tốc, loại bỏ nguy cơ nghẽn cổ chai luồng tương tác thoại thời gian thực. |
-| **Model Size / Footprint** | **$\sim 115\text{ MB}$** (ONNX int8 quantized weights) | Mô hình được lượng tử hóa siêu nhẹ, nạp sẵn trên bộ nhớ RAM để tối ưu hóa thời gian khởi chạy. |
+| **Inference Latency** | **$\le 35\text{ ms}$** (thực đo v1.1: **$10.614\text{ ms}$**, `P95 = 11.330 ms`) | Phân tích ngữ nghĩa siêu tốc trên CPU AVX2, loại bỏ nguy cơ nghẽn cổ chai luồng tương tác thoại thời gian thực. |
+| **Model Size / Footprint** | **$128.99\text{ MB}$** (`phobert_joint_meeting_nlu.onnx` int8 quantized) | Mô hình được lượng tử hóa siêu nhẹ, kết hợp `PhoBERTBPETokenizer` thuần Python không cần nạp PyTorch lúc chạy. |
 | **Meeting Intent Taxonomy** | **6 Nhóm Ý định Cốt lõi:**<br>1. `Summarize_Meeting` (Yêu cầu tóm tắt diễn biến)<br>2. `Query_Project_Knowledge` (Tra cứu tài liệu/RAG)<br>3. `Assign_Action_Item` (Giao nhiệm vụ/Task)<br>4. `Schedule_Followup` (Lên lịch họp tiếp)<br>5. `Explain_Technical_Concept` (Giải thích kỹ thuật)<br>6. `Chitchat_Clarification` (Giao tiếp/Xác nhận) | Khả năng bao phủ $\ge 98\%$ các tình huống giao tiếp và ra lệnh thực tế của người dùng trong cuộc họp trực tuyến. |
 | **Named Entity Slots** | `Person_Name` (Tên người), `Time_Window` (Khoảng thời gian), `Task_Description` (Mô tả công việc), `Deadline` (Hạn chót), `Document_Topic` (Chủ đề tài liệu), `Meeting_Tool` (Công cụ cuộc họp) | Trích xuất trọn vẹn và chuẩn hóa các tham số đầu vào cần thiết cho hệ thống gọi hàm ở Module 6. |
 | **Output Data Schema** | **Standardized NLU Payload JSON** | Cấu trúc dữ liệu đầu ra được chuẩn hóa nghiêm ngặt bằng Schema Validator để đồng bộ kết nối 7 Module. |

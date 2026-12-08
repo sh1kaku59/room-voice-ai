@@ -81,17 +81,17 @@ Module 6 vận hành thông qua vi kiến trúc 3 tầng xử lý nối tiếp:
 
 ### 2.2. Tầng 2: Dense-Sparse Hybrid RAG Engine (Động cơ Truy vấn Tri thức Đa nguồn)
 - **Thuật toán sử dụng:**
-  * **Dense Vector Retrieval (BGE-M3 Embeddings):** Chuyển đổi câu truy vấn và các đoạn văn bản tài liệu thành vector 1024 chiều. Tìm kiếm Top-K đoạn văn bản có độ tương đồng Cosine cao nhất.
+  * **Dense Vector Retrieval (BGE-M3 Embeddings — CPU Pinned):** Chuyển đổi câu truy vấn và các đoạn văn bản tài liệu thành vector 1024 chiều bằng `BAAI/bge-m3` ghim cứng trên CPU (`device="cpu"`, **0 MB VRAM**), lưu bền vững chỉ mục FAISS `IndexFlatIP` tại `data/vector_store/` và thực thi bất đồng bộ qua `loop.run_in_executor()` để không chặn vòng lặp sự kiện `asyncio`.
   * **Sparse Lexical Retrieval (BM25 Algorithm):** Tìm kiếm chính xác theo từ khóa thực thể (mã lỗi, tên hàm API, thuật ngữ viết tắt) mà vector embedding dễ bị bỏ sót.
-  * **Reciprocal Rank Fusion (RRF):** Kết hợp thứ hạng từ Dense và Sparse Search để chọn ra $K=3$ đoạn tri thức đắt giá nhất đưa vào Prompt.
-- **Những gì ta khai thác/code:** Sử dụng thư viện FAISS hoặc InMemory HNSW kết hợp `rank_bm25` chạy mượt mà trên CPU/RAM.
+  * **Reciprocal Rank Fusion (RRF):** Kết hợp thứ hạng từ Dense và Sparse Search ($k=60$) để chọn ra `RAG_TOP_K = 5` đoạn tri thức đắt giá nhất đưa vào Prompt.
+- **Những gì ta khai thác/code:** Sử dụng thư viện FAISS (`IndexFlatIP`) kết hợp `rank_bm25` chạy thuần CPU/RAM, hỗ trợ nạp snapshot cục bộ offline.
 
 ### 2.3. Tầng 3: Quantized LLM Reasoning Core & Tool Dispatcher (Lõi AI Brain)
 - **Thuật toán sử dụng:**
   * **Qwen2.5-Instruct Backbone:** Mô hình ngôn ngữ thế hệ mới của Alibaba, được đánh giá là mô hình nhỏ (Small-LLM) hỗ trợ tiếng Việt và khả năng Native Function Calling tốt nhất hiện nay.
-  * **llama.cpp / GGUF CUDA Acceleration:** Nạp mô hình lượng tử hóa **Q4_K_M (4-bit)** vào GPU RTX 3050 qua thư viện `llama-cpp-python`. Mức chiếm dụng VRAM chỉ $\sim 1.8\text{ GB} - 2.5\text{ GB}$.
-  * **Constrained Structured Generation (JSON Logit Bias / Grammar Masking):** Sử dụng kỹ thuật áp mặt nạ Logit (Grammar Constrained Decoding) để ép mô hình trả về đúng định dạng JSON chuẩn khi cần thực thi Tool Calling, triệt tiêu $100\%$ nguy cơ sinh vỡ khung JSON.
-- **Những gì ta khai thác/code:** Khởi tạo `Llama(model_path="models/qwen2.5-3b-instruct-q4_k_m.gguf", n_gpu_layers=35, n_ctx=4096)`.
+  * **llama.cpp / GGUF CUDA Acceleration & Async Non-Blocking Streaming (v1.1):** Nạp mô hình lượng tử hóa **Q4_K_M (4-bit)** (`models/qwen2.5/qwen2.5-3b-instruct-q4_k_m.gguf`, tự động dò không phân biệt hoa-thường cho Linux/Docker qua `resolve_gguf_model_path()`) vào GPU RTX 3050 qua `llama-cpp-python` (`n_gpu_layers=-1`, `n_ctx=4096`, `n_batch=1024`, `flash_attn=True`, mức chiếm dụng thực tế **~2.25 GB VRAM**). Toàn bộ vòng lặp sinh token và gọi tool chạy trên worker thread với `_llm_lock` + `asyncio.Queue` (`call_soon_threadsafe`) để không chặn WebSocket/EventBus; câu xã giao ngắn tự giới hạn `max_tokens=160`.
+  * **Constrained Structured Generation (JSON Logit Bias / Grammar Masking):** Sử dụng `LlamaGrammar.from_json_schema()` để ép mô hình trả về đúng định dạng JSON chuẩn khi cần thực thi Tool Calling, triệt tiêu $100\%$ nguy cơ sinh vỡ khung JSON.
+- **Những gì ta khai thác/code:** Khởi tạo `Llama(model_path="models/qwen2.5/qwen2.5-3b-instruct-q4_k_m.gguf", n_gpu_layers=-1, n_ctx=4096, n_batch=1024, flash_attn=True)`.
 
 ---
 
@@ -167,8 +167,8 @@ graph TD
 | **Quantization Format** | **GGUF Q4_K_M (4-bit Medium Quantization)** | Nén mô hình giúp giảm 70% VRAM mà vẫn giữ $98\%$ chất lượng suy luận. |
 | **Inference Engine** | **llama-cpp-python (CUDA Acceleration)** | Tận dụng Tensor Cores của GPU NVIDIA RTX 3050. |
 | **VRAM GPU Allocation** | **$\le 2.2\text{ GB} - 2.5\text{ GB}$** (trên GPU RTX 3050 4GB) | Khớp hoàn toàn với ngân sách VRAM $\sim 3.0\text{ GB}$ còn lại sau khi trừ Module 3 ASR (~900MB). |
-| **Generation Speed & Latency** | **$\ge 28\text{ tokens/giây}$**, $\text{TTFT} \le 300\text{ ms}$ | Đảm bảo phản hồi nhanh chóng, không tạo khoảng lặng lâu trong cuộc họp. |
-| **RAG Retrieval Engine** | **Dense (BGE-M3) + Sparse (BM25) Hybrid RRF** | Đảm bảo tìm chính xác cả ý nghĩa tổng quan lẫn từ khóa kỹ thuật viết tắt. |
+| **Generation Speed & Latency** | **$\ge 25\text{ tokens/giây}$**, $\text{TTFT} \le 350\text{ ms}$ (thực đo v1.1: **$62.2\text{ tok/s}$**, **$\text{TTFT} = 218.28\text{ ms}$**) | Đảm bảo phản hồi nhanh chóng, truyền phát bất đồng bộ không khóa EventBus. |
+| **RAG Retrieval Engine** | **Dense (BGE-M3 CPU-pinned, FAISS) + Sparse (BM25) Hybrid RRF (`k=60`, `top_k=5`)** | Tìm chính xác cả ngữ nghĩa tổng quan lẫn từ khóa kỹ thuật viết tắt với 0 MB VRAM GPU. |
 | **RAM & CPU Footprint** | CPU: $\sim 10 - 15\%$, RAM: $\le 450\text{ MB}$ | Chạy mượt mà trên hệ thống Intel Core i7-12650H và 8GB RAM. |
 
 ---

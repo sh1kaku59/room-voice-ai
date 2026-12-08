@@ -84,11 +84,12 @@ Trong đó $\theta_{\text{start}} = 0.5$ (ngưỡng mở cổng) và $\theta_{\t
 └───────────────────────────────────────────────────────────────────────────┘
 ```
 
-#### 3.1. Chi tiết Tầng 1: WebRTC APM Core
-*   **AEC3:** Bộ lọc thích nghi miền tần số phân đoạn (PBFDAF) dùng thuật toán Normalized Least Mean Squares (NLMS).
-*   **Double-Talk Detector (DTD):** Tính toán tương quan chéo giữa tín hiệu micro và loa tham chiếu. Nếu phát hiện cả hai bên cùng nói đồng thời (Barge-in), hệ số thích nghi $\mu$ lập tức gán bằng 0 để tránh triệt tiêu giọng người nói thật.
-*   **High-Pass Filter:** Butterworth bậc 2 IIR với tần số cắt $80\text{Hz}$ loại bỏ dải hạ âm gây méo tín hiệu.
-*   **Digital AGC:** Đo năng lượng RMS trên cửa sổ động và điều chỉnh gain tuyến tính tự động đưa về mức tối ưu $-18\text{ dBFS}$.
+#### 3.1. Chi tiết Tầng 1: WebRTC APM Core & Quản lý Chống Vọng Loa Thực Tế
+*   **Kiến trúc chống vọng hai chế độ (v1.1 thực tế):**
+    *   *Chế độ mặc định — Half-Duplex Playback Lock + Audio Gate (`far_end_ref=None`):* Hệ thống khóa cổng Wake-Word/ASR qua `EventChannel.AUDIO_GATE_CONTROL` trong suốt lúc loa phát TTS + $250\text{ ms}$ cooldown xả vang nên không phát sinh tiếng vọng loa; Tầng 1 chạy trực tiếp **HPF 80 Hz + Smoothed EMA AGC** với độ trễ $< 0.1\text{ ms}$.
+    *   *Chế độ tùy chọn — Full-Duplex Barge-in (`far_end_ref != None`):* Kích hoạt bộ lọc thích nghi **NLMS AEC** ước lượng suy hao vọng loa (`_adaptive_aec_nlms`) kết hợp wrapper **WebRTC APM** (`apply_webrtc_apm`) sử dụng hàng đợi FIFO 10 ms ($160\text{ mẫu} = 320\text{ bytes}$) không rơi mẫu, hỗ trợ trực tiếp khung chuẩn $32\text{ ms}$ ($512\text{ mẫu}$).
+*   **High-Pass Filter:** Butterworth bậc 2 IIR (duy trì trạng thái trễ `zi`) với tần số cắt $80\text{Hz}$ loại bỏ dải hạ âm và DC offset gây méo tín hiệu.
+*   **Smoothed EMA Digital AGC:** Đo năng lượng RMS động và điều chỉnh gain mượt theo cơ chế fast-attack (`0.55`) / slow-release (`0.08–0.20`) về mức tối ưu $-18\text{ dBFS}$, kèm giới hạn khuếch đại nền yếu (`max_gain=2.0` khi `rms < 0.012`) và ngưỡng chống clipping (`0.35`).
 
 #### 3.2. Chi tiết Tầng 2: DeepFilterNet3 Engine
 *   **ERB Filterbank:** Chuyển đổi từ FFT tuyến tính sang dải tần số tương đương ERB (32 dải) nhằm tập trung năng lượng xử lý vào dải tần số âm thanh con người nghe rõ nhất (đặc biệt dải tần chứa thanh điệu tiếng Việt).
@@ -149,8 +150,8 @@ Bảng đối chuẩn chi tiết giúp chứng minh lựa chọn giải pháp:
 *   **Frame Size (Kích thước khung):** $512\text{ samples}$ ($32\text{ms}$ ở tần số $16\text{kHz}$ - cửa sổ tối ưu cho Silero VAD và DeepFilterNet3).
 *   **Hangover Buffer Limit:** $8\text{ frames}$ ($256\text{ms}$ lưu giữ trạng thái).
 *   **VAD Thresholds (Hysteresis):** $\theta_{\text{start}} = 0.5$, $\theta_{\text{end}} = 0.35$.
-*   **RAM Footprint Peak:** $< 45\text{ MB}$ (Chạy thuần CPU, sử dụng ONNX Runtime với CPU Execution Provider).
-*   **Lookahead Latency:** $\le 25\text{ ms}$ (Lookahead nội tại của DeepFilterNet3 là 2 frames).
+*   **RAM Footprint Peak:** $< 45\text{ MB}$ (Chạy thuần CPU, sử dụng ONNX Runtime với CPU Execution Provider, 0 MB VRAM).
+*   **Lookahead Latency & Hiệu năng thực đo (v1.1 trên Intel Core i7-12650H):** Lookahead nội tại của DeepFilterNet3 là 2 frames (48 kHz buffered với ngữ cảnh 128 ms). Đo thực tế qua `verify_module1.py --real-models`: **$0.220\text{ ms/frame}$** khi chỉ chạy HPF + Smoothed AGC + Silero VAD v5 (DeepFilter tắt), **$9.860\text{ ms/frame}$** (`P95 = 11.295 ms`, đạt chuẩn thời gian thực $\le 32\text{ ms/frame}$) khi bật đồng thời DeepFilterNet3 + Silero VAD v5, và **$0.034\text{ ms/frame}$** ở chế độ fallback nhanh không nạp trọng số nơ-ron.
 
 ---
 

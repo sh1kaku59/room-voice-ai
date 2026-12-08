@@ -45,7 +45,7 @@ Sau khi **Module 6 (Core Reasoning AI Brain & RAG)** thực thi xong quá trình
 1.  **Độ trễ toàn chuỗi Audio-to-Audio (End-to-End Latency):** Tổng thời gian tính từ khi người dùng kết thúc câu phát biểu cho đến khi âm thanh giọng nói của trợ lý AI bắt đầu phát ra loa phải đạt $\le 1.5\text{s} - 2.0\text{s}$ [2, 5].
 2.  **Độ trễ tổng hợp giọng nói cực thấp (First-Clause TTS Latency):** Thời gian tổng hợp âm thanh cho vế câu đầu tiên (First Clause TTS Latency) đạt $\le 100\text{ms} - 120\text{ms}$ trên CPU [2, 4].
 3.  **Chất lượng giọng đọc tự nhiên (Natural Speech Synthesis Quality):** Đạt điểm số đánh giá chất lượng giọng đọc chủ quan $\text{MOS (Mean Opinion Score)} \ge 4.1 / 5.0$ đối với tiếng Việt đa vùng miền, bảo toàn ngữ điệu ngắt nghỉ theo dấu câu [2, 4].
-4.  **Tối ưu hóa tài nguyên phần cứng (Zero-VRAM / Minimal CPU Footprint):** Toàn bộ pipeline Module 7 được thiết kế chạy bằng mô hình **Kokoro-82M Vietnamese ONNX** (hoặc **Piper-TTS**) trên CPU Intel Core i7-12650H qua tập lệnh AVX2 với mức chiếm dụng $< 90\text{ MB}$ RAM và $0\text{ MB}$ VRAM GPU, bảo toàn $100\%$ bộ nhớ GPU RTX 3050 dành cho Module 6 (AI Brain) [2, 4].
+4.  **Tối ưu hóa tài nguyên phần cứng (Zero-VRAM / Minimal CPU Footprint):** Toàn bộ pipeline Module 7 chạy thuần trên CPU Intel Core i7-12650H qua tập lệnh AVX2 (ONNX Runtime) với $0\text{ MB}$ VRAM GPU. **Ghi chú minh bạch bản triển khai thực tế v1.1:** Trọng số ONNX tiếng Việt đang triển khai chính thức là **Piper VITS (`vi_VN-vais1000-medium`, $60.27\text{ MB}$, `TTS_LENGTH_SCALE=1.50`)** đặt tại đường dẫn tương thích ngược `models/kokoro_tts/kokoro-82m-vi.onnx` kèm bảng ánh xạ 256 âm vị `kokoro-82m-vi.onnx.json`, bảo toàn $100\%$ bộ nhớ GPU RTX 3050 cho Module 3 và Module 6 [2, 4].
 
 ---
 
@@ -62,9 +62,9 @@ Module 7 vận hành theo vi kiến trúc 3 tầng xử lý song song:
 *   **PATH 1 - Chat Formatter Engine (Text Stream):** 
     *   Nhận toàn bộ văn bản phản hồi thô từ Module 6, bọc định dạng Markdown chuẩn mực (bôi đậm tiêu đề, định dạng danh sách gạch đầu dòng, đóng khung công việc Action Items) [2, 4].
     *   Sử dụng kết nối **WebSocket / Webhook** để đẩy tin nhắn văn bản thời gian thực lên giao diện khung chat cuộc họp mà không gây giật lag màn hình [2, 4].
-*   **PATH 2 - Streaming Neural TTS Engine (Voice Stream - Kokoro-82M ONNX):**
-    *   **Mô hình Kokoro-82M:** Mô hình nơ-ron tổng hợp tiếng nói End-to-End siêu gọn nhẹ (chỉ 82 triệu tham số) được chuyển đổi sang định dạng ONNX int8/fp32 [2, 4].
-    *   **Neural Synthesis Pipeline:** Vế câu văn bản đi qua Phoneme Encoder để chuyển thành chuỗi âm vị, sau đó Vocoder nơ-ron sinh dạng sóng âm thanh Mono Float32 PCM (24,000 Hz) trong thời gian $< 100\text{ms}$ trên 1-2 cores CPU Intel i7 [2, 4].
+*   **PATH 2 - Streaming Neural TTS Engine (Voice Stream — Triển khai thực tế: Piper VITS `vi_VN-vais1000-medium` ONNX):**
+    *   **Trọng số ONNX triển khai thực tế:** Sử dụng mô hình **Piper VITS tiếng Việt (`vi_VN-vais1000-medium`, $60.27\text{ MB}$, lưu tại đường dẫn tương thích `models/kokoro_tts/kokoro-82m-vi.onnx`)** kết hợp bộ chuyển đổi Vietnamese IPA G2P & 6 thanh điệu nội bộ (`kokoro-82m-vi.onnx.json`), tốc độ đọc `TTS_LENGTH_SCALE = 1.50`.
+    *   **Decoupled Async Per-Session TTS Worker (v1.1):** Mỗi phiên chạy hàng đợi TTS riêng (`_tts_queues` + `_tts_workers` + `_tts_epoch`) thực thi `_synthesize_text_to_bytes()` trong `run_in_executor()`, phát luồng âm thanh `24,000 Hz` Mono PCM theo khối `16,384` bytes mà không chặn vòng lặp nhận token của Module 6; đo thực tế qua `verify_module7.py`: **$\text{TTFS} = 80.96\text{ ms}$** ($\le 120\text{ ms}$, $0\text{ MB}$ VRAM) [2, 4].
 
 ###### 2.3. Tầng 3: Multimodal Synchronizer & Stream Injector
 *   **WebSocket Dispatcher:** Điều phối việc hiển thị văn bản theo từng block câu, đảm bảo đồng bộ mượt mà với luồng giọng đọc [2, 4].
@@ -147,10 +147,10 @@ Phân tích so sánh 5 giải pháp tổng hợp tiếng nói (TTS) và sinh vă
 
 | Thông số kỹ thuật | Giá trị chuẩn hóa | Cơ sở kỹ thuật & Đảm bảo hệ thống |
 | :--- | :--- | :--- |
-| **Core TTS Architecture** | **Kokoro-82M Vietnamese ONNX / Piper-TTS (VITS)** | Mô hình nơ-ron tổng hợp tiếng nói End-to-End siêu nhẹ, ngắt nghỉ mượt mà. |
-| **Execution Provider** | **ONNX Runtime (CPU Execution Provider - AVX2)** | Chạy thuần trên CPU Intel i7-12650H, $0\text{MB}$ VRAM GPU. |
+| **Core TTS Architecture** | **Piper VITS `vi_VN-vais1000-medium` ONNX ($60.27\text{ MB}$, đường dẫn tương thích `kokoro-82m-vi.onnx`)** | Mô hình VITS tiếng Việt End-to-End triển khai thực tế trên CPU AVX2 kèm Vietnamese IPA G2P 256 ký hiệu (giữ kiến trúc so sánh Kokoro-82M ở phần đối chuẩn). |
+| **Execution Provider** | **ONNX Runtime (CPU Execution Provider - AVX2)** | Chạy thuần trên CPU Intel i7-12650H, $0\text{MB}$ VRAM GPU, tách worker bất đồng bộ riêng theo phiên. |
 | **Audio-to-Audio E2E Latency** | $\le 1.5\text{s} - 2.0\text{s}$ | Đảm bảo phản hồi giọng nói tức thì trong phòng họp. |
-| **First-Clause TTS Latency** | $\le 100\text{ms} - 120\text{ms}$ / vế câu | Bắt đầu tổng hợp vế câu đầu tiên ngay khi LLM xuất hiện dấu phẩy/chấm. |
+| **First-Clause TTS Latency** | $\le 120\text{ms}$ / vế câu (thực đo v1.1: **$80.96\text{ ms}$**) | Bắt đầu tổng hợp vế câu đầu tiên ngay khi LLM xuất hiện dấu phẩy/chấm qua worker bất đồng bộ. |
 | **Speech Quality (MOS)** | $\text{MOS} \ge 4.1 / 5.0$ (Giọng đọc tự nhiên, chuẩn 3 miền) | Tái tạo chính xác 5 thanh điệu tiếng Việt và ngữ điệu câu hỏi/câu lệnh. |
 | **Output Audio Format** | $24,000\text{ Hz}$ hoặc $16,000\text{ Hz}$, Mono Float32 PCM | Khớp hoàn toàn với tiêu chuẩn kênh âm thanh cuộc họp WebRTC/SIP. |
 | **Output Text Format** | Markdown, Bullet points, Action Items Table | Hiển thị cấu trúc rõ ràng, chuyên nghiệp trên khung chat. |

@@ -96,9 +96,10 @@ Lấy cảm hứng từ hệ điều hành MemGPT (Packer et al., UC Berkeley 20
 2. **Rolling Summary Buffer (Bộ nhớ trung hạn):**
    * Cơ chế cảnh báo áp lực bộ nhớ (**Memory Pressure Check**): Khi số lượng lượt thoại trong Working Context đạt ngưỡng cảnh báo $\ge 70\%$ dung lượng (ví dụ: 8/12 lượt), hệ thống tự động kích hoạt tiến trình xả bộ nhớ (**Eviction**).
    * Tóm tắt tự hồi quy (Recursive Summarization): Nén các lượt thoại cũ nhất thành một đoạn tóm tắt diễn biến ngắn gọn và chuyển vào Rolling Summary Buffer.
-3. **Archival Vector Storage (Bộ nhớ dài hạn):**
-   * Cấu trúc: Động cơ chỉ mục vector đồ thị **InMemory HNSW** (Hierarchical Navigable Small World).
-   * Nhiệm vụ: Tự động trích xuất và lưu trữ vĩnh viễn các lượt thoại chứa Intent quan trọng (`Assign_Action_Item`, `Schedule_Followup`, `Query_Project_Knowledge`) cùng các Slots tương ứng (Task, Deadline, Person). Truy vấn siêu tốc với độ phức tạp $O(\log N)$.
+3. **Archival Storage & SQLite Persistence (Bộ nhớ dài hạn — triển khai thực tế v1.1):**
+   * Cấu trúc thực tế: Danh sách quyết định/hành động trong RAM (`archival_decisions`) được đánh chỉ mục bằng **Lightweight CPU Hashing Vectorizer (128 chiều, CRC32 unigram + bigram, 0 MB VRAM)** và lưu bền vững xuống **SQLite (`data/archival_memory.db`)** thay vì phụ thuộc thư viện LangChain/HNSW ngoài.
+   * Nhiệm vụ: Tự động trích xuất và lưu trữ vĩnh viễn các lượt thoại chứa Intent quan trọng (`Assign_Action_Item`, `Schedule_Followup`, `Query_Project_Knowledge`) cùng các Slots tương ứng (Person, Task, Deadline, Tool). Khi chế độ CLI khởi động lại cùng `session_id`, hàm `load(restore_from_db=True)` tự động khôi phục lại toàn bộ `working_context`, `archival_decisions`, `rolling_summaries`, `speaker_profiles` và `current_topic` từ SQLite vào RAM.
+   * Ngoài ra, `_should_update_topic()` bảo vệ chủ đề hiện tại khỏi bị ghi đè bởi các câu đệm/xã giao ngắn, và `_on_nlu_output()` bỏ qua phát `CONTEXT_READY` khi `route_to_ai_brain=False`.
 
 #### **2.3. Tầng 3: Token Budget Compiler & Payload Serializer**
 * **Chức năng:** Biên dịch dữ liệu từ 3 lớp bộ nhớ thành một Prompt cấu trúc hoàn chỉnh trước khi chuyển giao cho Module 6.
@@ -207,9 +208,9 @@ sequenceDiagram
 
 | Thông số kỹ thuật | Giá trị chuẩn hóa | Cơ sở kỹ thuật & Đảm bảo hệ thống |
 | :--- | :--- | :--- |
-| **Core Memory Architecture** | **MemGPT OS-inspired Multi-Tiered Memory + LangChain Summary Buffer** | Tích hợp bộ nhớ ngắn hạn FIFO Queue, bộ nhớ trung hạn Rolling Summary và bộ nhớ dài hạn Archival Vector Index. |
-| **Execution Provider & Hardware** | **Pure CPU Execution (AVX2 Instructions) - 0MB VRAM GPU** | Vận hành $100\%$ trên CPU Intel Core i7-12650H, bảo toàn $100\%$ VRAM cho GPU RTX 3050 ở Module 6. |
-| **Context Retrieval Latency** | **$\le 15.0\text{ ms}$** | Tốc độ truy xuất InMemory Vector Index và đệm trượt cực nhanh trên RAM CPU. |
+| **Core Memory Architecture** | **MemGPT OS-inspired Multi-Tiered Memory + SQLite Persistence (`archival_memory.db`)** | Bộ nhớ ngắn hạn FIFO Queue (12 turns), bộ nhớ trung hạn Rolling Summary, Archival Decisions kèm CPU 128-dim Hashing Vectorizer & tự khôi phục RAM trong `load()`. |
+| **Execution Provider & Hardware** | **Pure CPU Execution (AVX2 Instructions) - 0MB VRAM GPU** | Vận hành $100\%$ trên CPU Intel Core i7-12650H, bảo toàn $100\%$ VRAM cho GPU RTX 3050 ở Module 3 & 6. |
+| **Context Retrieval Latency** | **$\le 15.0\text{ ms}$** (thực đo v1.1: **$0.100\text{ ms}$**, Max `0.214 ms`) | Tốc độ biên dịch Dynamic Prompt 4 khối và chấm điểm Hybrid Relevance siêu tốc trên RAM CPU. |
 | **Token Budget Capacity** | **Strict 2,000 - 4,000 tokens** (Mặc định $B_{\text{max}} = 3,000$) | Cắt gọt và định lượng token chính xác qua thư viện `tiktoken`, tối ưu cho mô hình Qwen2.5. |
 | **Working Memory Queue Size** | **10 – 15 turns** (Mặc định `max_working_turns = 12`) | Giữ nguyên văn bản thô của các câu nói vừa diễn ra để đảm bảo khả năng phản hồi nối tiếp mượt mà. |
 | **Memory Pressure Threshold** | **$\ge 70\%$ FIFO Capacity** | Tự động kích hoạt cơ chế tóm tắt tự hồi quy và đẩy dữ liệu cũ vào Archival Vector Store. |

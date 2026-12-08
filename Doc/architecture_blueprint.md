@@ -20,20 +20,20 @@ Tài liệu Đặc tả Kiến trúc và Yêu cầu Hệ thống này bọc toà
 | • Quản lý trạng thái và bộ nhớ ngữ cảnh cuộc họp kéo dài (MemGPT-inspired hierarchical memory: Working, Rolling, Archival). | • Triển khai hạ tầng máy chủ GPU quy mô siêu lớn vượt quá giới hạn phần cứng thực nghiệm đề xuất (RTX 3050). |
 | • Động cơ truy vấn tri thức lai (Dense-Sparse Hybrid RAG) kết hợp gọi hàm tự động (JSON Function Calling). | |
 | • Sinh phản hồi đa phương thức đồng thời: Luồng văn bản Markdown gửi qua WebSocket và luồng giọng nói tự nhiên (Neural TTS) qua kênh Audio. | |
-| • Đóng gói mã nguồn, phát hành mô hình trên Hugging Face Model Hub và triển khai Web Demo tương tác trên Gradio Spaces. | |
+| • Đóng gói mã nguồn, phát hành mô hình trên Hugging Face Model Hub và triển khai Web Demo tương tác cục bộ (`room_voice_demo/`, FastAPI + WebSocket). | |
 
 ---
 
 ## 2. Kiến trúc Phần cứng & Phân bổ Tài nguyên (Hardware Budget Allocation)
 
-Để hệ thống hoạt động mượt mà thời gian thực trên một laptop thông dụng (Cấu hình thực nghiệm: **CPU Intel Core i7-12650H, GPU NVIDIA RTX 3050 Laptop 4GB VRAM, RAM 8GB**), hệ thống áp dụng chiến lược phân bổ tài nguyên cực kỳ nghiêm ngặt (**Hybrid Edge-Cloud Architecture**):
+Để hệ thống hoạt động mượt mà thời gian thực trên một laptop thông dụng (Cấu hình thực nghiệm: **CPU Intel Core i7-12650H, GPU NVIDIA RTX 3050 Laptop 4GB VRAM, RAM 8GB**), hệ thống áp dụng chiến lược phân bổ tài nguyên nghiêm ngặt (**Hybrid Edge Architecture — 100% Local Offline**):
 
 ### 2.1. Phân tầng thực thi
-1. **Thuần CPU Execution (0 MB VRAM GPU):** Các Module 1 (Signal Enhancement), Module 2 (Wake-word), Module 4 (NLU), Module 5 (Context Manager) và Module 7 (Multimodal Generation) được tối ưu hóa bằng tập lệnh **AVX2** và động cơ **ONNX Runtime** để chạy hoàn toàn trên CPU.
+1. **Thuần CPU Execution (0 MB VRAM GPU):** Các Module 1 (Signal Enhancement), Module 2 (Wake-word), Module 4 (NLU), Module 5 (Context Manager), Module 6 RAG (`BAAI/bge-m3` + FAISS + BM25) và Module 7 (Multimodal Generation) được tối ưu hóa bằng tập lệnh **AVX2** và động cơ **ONNX Runtime** để chạy hoàn toàn trên CPU.
 2. **GPU Acceleration (VRAM Allocation):** Bộ nhớ VRAM 4GB của GPU được để dành trọn vẹn cho hai mô hình nơ-ron nặng nhất:
-   * **Module 3 (Streaming ASR):** Sử dụng engine CTranslate2 (PhoWhisper-small lượng tử hóa `int8_float16`) chiếm dụng **~850 MB - 950 MB VRAM**.
-   * **Module 6 (LLM AI Brain):** Sử dụng llama-cpp-python / vLLM (Qwen2.5-3B-Instruct lượng tử hóa `int4` GGUF) chiếm dụng **~2.2 GB - 2.5 GB VRAM**.
-3. **Tổng tải VRAM toàn hệ thống:** Được khống chế an toàn trong khoảng **~3.3 GB - 3.9 GB**, tránh hoàn toàn hiện tượng tràn bộ nhớ đồ họa (Out of Memory - OOM) và lag máy.
+   * **Module 3 (Streaming ASR):** Sử dụng engine CTranslate2 (`PhoWhisper-small` định dạng `float16`, đóng gói kèm `tokenizer.json` chạy 100% offline `local_files_only=True`) chiếm dụng **~850 MB - 950 MB VRAM**.
+   * **Module 6 (LLM AI Brain):** Sử dụng `llama-cpp-python` CUDA (`qwen2.5-3b-instruct-q4_k_m.gguf` lượng tử hóa `int4` GGUF) chiếm dụng **~2.25 GB VRAM** (ngân sách tối đa `2.5 GB`).
+3. **Tổng tải VRAM toàn hệ thống:** Được khống chế an toàn ở mức **~3.20 GB / 4.00 GB** (dư **~800 MB** vùng đệm an toàn), tránh hoàn toàn hiện tượng tràn bộ nhớ đồ họa (Out of Memory - OOM) và lag máy.
 
 ---
 
@@ -82,11 +82,16 @@ room_voice_ai/
 │   │   ├── brain.py            # File code chính (Qwen2.5 GPU + Grammar Masking)
 │   │   └── rag_engine.py       # Công cụ tìm kiếm lai (Dense-Sparse Hybrid RAG)
 │   │
-│   └── module7_output/         # MODULE 7: Sinh phản hồi đa phương thức (CPU)
+│   ├── module7_output/         # MODULE 7: Sinh phản hồi đa phương thức (CPU)
 │       ├── __init__.py
-│       └── generator.py        # File code chính (Markdown WebSocket + Kokoro TTS ONNX)
+│       └── generator.py        # File code chính (Markdown WebSocket + Piper VITS ONNX TTS)
 │
-├── tests/                      # Thư mục chứa các kịch bản kiểm thử độc lập cho từng module
+├── scripts/                    # Công cụ tải/kiểm kê model, huấn luyện và kiểm chứng KPI
+│   ├── setup_production_models.py
+│   ├── training/               # record_wakeword_samples.py, train_module2_openwakeword.py, train_module4_phobert_joint.py
+│   └── verification/           # verify_module1.py .. verify_module7.py (hỗ trợ --real-models)
+│
+├── tests/                      # Thư mục chứa 121 kịch bản kiểm thử độc lập cho 7 module
 │   ├── test_module1.py
 │   ├── test_module2.py
 │   ├── test_module3.py
@@ -98,6 +103,8 @@ room_voice_ai/
 ├── main_pipeline.py            # Điều phối trạng thái chính (State Machine & Event Orchestrator)
 ├── requirements.txt            # Danh sách các thư viện Python cài đặt
 └── README.md                   # Hướng dẫn vận hành hệ thống
+
+room_voice_demo/                # Ứng dụng Web Demo tương tác cục bộ (FastAPI + WebSocket + SQLite, 4 tests)
 ```
 
 ---
@@ -151,10 +158,10 @@ Hệ thống RooM vận hành theo mô hình hướng sự kiện (Event-Driven)
    * Ngay khi Silero VAD v5 phát hiện giọng người nói ($P(\text{Speech}) \ge 0.5$), khung âm thanh sạch được đẩy vào bộ đệm trượt **Circular RingBuffer 1.5s** của **Module 2** (Wake-word Detection).
    * Module 2 chạy mô hình OpenWakeWord để dự đoán xác suất xuất hiện từ khóa gọi tên (ví dụ: *"Starlight ơi"*, *"AI Trợ lý"*). Nếu không phát hiện từ khóa, khung âm thanh bị hủy bỏ khỏi RAM, hệ thống tiếp tục duy trì trạng thái thụ động.
 3. **Trạng thái Lắng nghe Tích cực (Active Listening State):**
-   * Khi xác suất từ khóa vượt ngưỡng kích hoạt $\theta_{\text{wake}} \ge 0.75$, hệ thống phát sự kiện `EVENT_WAKEUP`, chuyển đổi toàn bộ pipeline sang trạng thái chủ động.
-   * Đồng thời, hệ thống kích hoạt **Refractory Cooldown Lockout (khóa trơ 2.0 giây)** để chống hiện tượng kích hoạt lặp khi người dùng phát âm kéo dài.
-   * Toàn bộ luồng âm thanh câu hỏi tiếp theo được dẫn thẳng vào **Module 3** để dịch thời gian thực, truyền tiếp qua **Module 4**, **Module 5**, **Module 6**, và cuối cùng **Module 7** thực hiện phản hồi song song (Markdown Chat + Giọng đọc TTS).
-   * Sau khi Module 7 kết thúc việc phát âm thanh phản hồi, hệ thống tự động dọn dẹp các bộ đệm và quay trở lại **Trạng thái Giám sát Thụ động**.
+   * Khi xác suất từ khóa vượt ngưỡng kích hoạt $\theta_{\text{wake}} \ge 0.75$ (làm mịn qua cửa sổ $K=6$ khung / $192\text{ ms}$), hệ thống phát sự kiện `EventChannel.WAKE_WORD`, chuyển đổi toàn bộ pipeline sang trạng thái chủ động.
+   * Đồng thời, hệ thống kích hoạt **Refractory Cooldown Lockout (khóa trơ 2.0 giây / 62 khung)** để chống hiện tượng kích hoạt lặp khi người dùng phát âm kéo dài.
+   * Toàn bộ luồng âm thanh câu hỏi tiếp theo được dẫn thẳng vào **Module 3** để dịch thời gian thực (tự chốt câu sau $32$ khung im lặng liên tiếp = $1,024\text{ ms}$ sau $256\text{ ms}$ VAD hangover), truyền tiếp qua **Module 4**, **Module 5**, **Module 6**, và cuối cùng **Module 7** thực hiện phản hồi song song (Markdown Chat + Giọng đọc TTS).
+   * Trong suốt thời gian phát âm thanh phản hồi (cộng thêm $250\text{ ms}$ cooldown xả vang), cơ chế **Playback Lock + `AUDIO_GATE_CONTROL`** tạm khóa cổng Wake-word/ASR (Half-Duplex chống vọng loa), sau đó tự động dọn đệm và quay trở lại **Trạng thái Giám sát Thụ động**.
 
 ---
 
@@ -256,13 +263,13 @@ Hệ thống RooM chốt hạ việc áp dụng các mô hình và thuật toán
 
 | Module | Chức năng kỹ thuật | Mô hình / Công nghệ chọn (Adopt) | Lý do khoa học & Kỹ thuật chọn | Mô hình loại bỏ (Reject) & Lý do loại |
 | :---: | :--- | :--- | :--- | :--- |
-| **1** | AEC, AGC, Lọc nhiễu & VAD | **WebRTC APM + DeepFilterNet3 + Silero VAD v5** | • Đạt chỉ số chất lượng âm học **DNSMOS: 4.18 / 5.0**.<br>• Bảo toàn 100% tần số cơ bản ($F_0$) của thanh điệu tiếng Việt.<br>• Giảm **80% tải CPU** khi im lặng.<br>• 0 MB GPU VRAM. | • **RNNoise:** Làm méo và mờ các phụ âm ma sát ($s, x, tr, ch$) và dấu thanh hỏi/ngã tiếng Việt.<br>• **MossFormer2:** Đòi hỏi GPU và độ trễ khối quá cao ($> 150\text{ ms}$). |
-| **2** | Nhận diện từ khóa gọi tên AI | **OpenWakeWord Custom Engine** (ONNX int8) | • Suy luận siêu nhẹ trên CPU ($< 3.5\text{ ms}$ / frame).<br>• Tỷ lệ kích hoạt đúng **TPR $\ge 96.2\%$**.<br>•FAR $< 0.5$ lần/giờ. | • **Picovoice Porcupine:** Mã nguồn đóng hoàn toàn, vi phạm tiêu chí học thuật và mã nguồn mở tự do. |
-| **3** | Chuyển giọng nói thành văn bản | **Faster-Whisper (PhoWhisper-small weights)** | • **CTranslate2** tối ưu hóa CUDA Tensor Cores, nhanh gấp 4 lần PyTorch.<br>• **WER: 8.8% - 9.5%** trên tiếng Việt.<br>• Chỉ chiếm **~900 MB VRAM**. | • **SenseVoice-Small:** Tốc độ nhanh nhưng độ chính xác ngữ âm tiếng Việt và dấu thanh chưa tối ưu.<br>• **Vanilla Whisper (PyTorch):** Chiếm dụng $> 2.2\text{ GB}$ VRAM, gây tràn card RTX 3050. |
-| **4** | Phân tích ý định & Thực thể | **PhoBERT-Joint ONNX** (int8) | • Fine-tune sâu trên 20GB ngữ liệu tiếng Việt của VinAI.<br>• Học đồng thời Intent và Slot tiết kiệm 50% tài nguyên.<br>• Độ trễ **$\le 35\text{ ms}$** trên CPU. | • **mBERT / XLM-R:** Quá cồng kềnh, bộ tách từ SentencePiece làm vụn âm tiết tiếng Việt gây lệch ranh giới slot. |
-| **5** | Quản lý bộ nhớ ngữ cảnh | **MemGPT OS Framework + LangChain Buffer + InMemory HNSW** | • Quản lý bộ nhớ phân tầng tự điều tiết qua các ngắt sự kiện.<br>• Thuật toán Knapsack khống chế Token nghiêm ngặt.<br>• 0 MB GPU VRAM. | • **Transformer-XL KV-Cache:** Yêu cầu lưu trữ KV Cache liên tục trên GPU gây cạn kiệt VRAM RTX 3050. |
-| **6** | Lõi suy luận AI Brain & RAG | **Qwen2.5-3B-Instruct GGUF (int4) + Hybrid RAG (BGE-M3 + BM25)** | • Điểm chuẩn **VMLU: 62.5 pts**.<br>• Tỷ lệ gọi hàm chính xác **$\ge 96.0\%$**.<br>• Dung lượng VRAM chiếm dụng cực đẹp **~2.2 GB** trên CUDA. | • **Llama-3.2-3B:** Khả năng hiểu ngữ pháp tiếng Việt và tỷ lệ sinh đúng JSON Function Call kém mượt hơn.<br>• **Cloud APIs:** Phụ thuộc mạng, độ trễ cao và vi phạm tính đóng gói offline. |
-| **7** | Sinh phản hồi đa phương thức | **Kokoro-82M Vietnamese ONNX + Punctuation Splitter** | • Tổng hợp vế câu đầu tiên cực nhanh **$< 100\text{ ms}$** trên CPU.<br>• Giọng đọc chuẩn 3 miền Bắc-Trung-Nam tự nhiên **MOS $\ge 4.18$**.<br>• 0 MB GPU VRAM. | • **F5-TTS:** Độ trễ suy luận rất cao ($> 450\text{ ms}$) và ngốn $> 1.4\text{ GB}$ GPU VRAM, không đạt chuẩn thời gian thực. |
+| **1** | AEC, AGC, Lọc nhiễu & VAD | **HPF 80Hz + Smoothed EMA AGC + DeepFilterNet3 + Silero VAD v5** *(kèm NLMS AEC + WebRTC APM tùy chọn Full-Duplex)* | • Chế độ mặc định Half-Duplex dùng Playback Lock + Audio Gate ($0\text{ ms}$ overhead AEC).<br>• Đạt chỉ số chất lượng âm học **DNSMOS: 4.18 / 5.0**, bảo toàn $F_0$ tiếng Việt.<br>• Độ trễ thực tế CPU: $0.22\text{ ms}$ (Silero VAD) / $9.86\text{ ms}$ (DF3+VAD $\le 32\text{ ms}$), 0 MB VRAM. | • **RNNoise:** Làm méo và mờ các phụ âm ma sát ($s, x, tr, ch$) và dấu thanh hỏi/ngã tiếng Việt.<br>• **MossFormer2:** Đòi hỏi GPU và độ trễ khối quá cao ($> 150\text{ ms}$). |
+| **2** | Nhận diện từ khóa gọi tên AI | **OpenWakeWord Custom Engine** (80-Mel `[0, 8000]` Hz, ONNX int8, $0.63\text{ MB}$) | • Suy luận siêu nhẹ trên CPU ($2.07\text{ ms}$ / frame, $K=6 / 192\text{ ms}$).<br>• Fine-tune giọng thực + tổng hợp: **Val Acc $99.68\%$**, **Real Neg Stream FP $0/16$**. | • **Picovoice Porcupine:** Mã nguồn đóng hoàn toàn, vi phạm tiêu chí học thuật và mã nguồn mở tự do. |
+| **3** | Chuyển giọng nói thành văn bản | **Faster-Whisper (PhoWhisper-small CTranslate2 `float16` + `tokenizer.json` Offline)** | • **CTranslate2** tối ưu hóa CUDA Tensor Cores ($\text{RTF} \approx 0.048 – 0.056$, nhanh gấp ~20 lần thời gian thực).<br>• Chạy 100% Offline (`local_files_only=True`), **~950 MB VRAM**, Auto-EOS 32 khung ($1,024\text{ ms}$). | • **SenseVoice-Small:** Tốc độ nhanh nhưng độ chính xác ngữ âm tiếng Việt và dấu thanh chưa tối ưu.<br>• **Vanilla Whisper (PyTorch):** Chiếm dụng $> 2.2\text{ GB}$ VRAM, gây tràn card RTX 3050. |
+| **4** | Phân tích ý định & Thực thể | **PhoBERT-Joint ONNX INT8** ($128.99\text{ MB}$) + `PhoBERTBPETokenizer` | • Fine-tune trên `vinai/phobert-base-v2` (8 epochs, 3.000 mẫu gồm cả `B-TOOL`/`I-TOOL`: `IntentAcc=100%`, `EntityBIOAcc=95.27%`).<br>• Độ trễ thực tế **$10.61\text{ ms}$** ($\le 35\text{ ms}$) trên CPU, 0 MB VRAM. | • **mBERT / XLM-R:** Quá cồng kềnh, bộ tách từ SentencePiece làm vụn âm tiết tiếng Việt gây lệch ranh giới slot. |
+| **5** | Quản lý bộ nhớ ngữ cảnh | **MemGPT Hierarchical Memory + CPU Hashing Vectorizer (128-dim) + SQLite Archival** | • Quản lý bộ nhớ 3 tầng (Working FIFO 12 turns, Rolling Summary, SQLite + tự khôi phục RAM trong `load()`).<br>• Thuật toán Knapsack khống chế 3.000 token trong **$0.10\text{ ms}$**, 0 MB VRAM. | • **Transformer-XL KV-Cache:** Yêu cầu lưu trữ KV Cache liên tục trên GPU gây cạn kiệt VRAM RTX 3050. |
+| **6** | Lõi suy luận AI Brain & RAG | **Qwen2.5-3B-Instruct GGUF (`qwen2.5-3b-instruct-q4_k_m.gguf`) + Hybrid RAG (CPU BGE-M3 FAISS + BM25, `top_k=5`)** | • Suy luận CUDA RTX 3050: **TTFT $218.28\text{ ms}$**, **$62.2\text{ tok/s}$**, **~2.25 GB VRAM**.<br>• Async non-blocking streaming + `LlamaGrammar` JSON $100\%$, BGE-M3 ghim cứng trên CPU (0 MB VRAM). | • **Llama-3.2-3B:** Khả năng hiểu ngữ pháp tiếng Việt và tỷ lệ sinh đúng JSON Function Call kém mượt hơn.<br>• **Cloud APIs:** Phụ thuộc mạng, độ trễ cao và vi phạm tính đóng gói offline. |
+| **7** | Sinh phản hồi đa phương thức | **Piper VITS Vietnamese ONNX (`vi_VN-vais1000-medium`, $60.27\text{ MB}$ tại đường dẫn tương thích `kokoro-82m-vi.onnx`) + Async Worker & Clause Splitter** | • Tổng hợp vế câu đầu tiên **$80.96\text{ ms}$** ($\le 120\text{ ms}$) trên CPU AVX2, 0 MB VRAM, 24 kHz PCM.<br>• Tách riêng hàng đợi TTS bất đồng bộ theo phiên giúp không chặn luồng sinh token của Module 6. | • **F5-TTS:** Độ trễ suy luận rất cao ($> 450\text{ ms}$) và ngốn $> 1.4\text{ GB}$ GPU VRAM, không đạt chuẩn thời gian thực. |
 
 ---
 

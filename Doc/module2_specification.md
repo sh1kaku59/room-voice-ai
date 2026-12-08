@@ -36,14 +36,14 @@ Hệ thống Wake-word vận hành liên tục theo vi kiến trúc 3 tầng x�
 
 #### 2.1. Tầng 1: Sliding Acoustic Feature Extraction (Bộ đệm trượt đặc trưng âm học)
 *   **Circular Audio RingBuffer:** Hệ thống duy trì một bộ đệm vòng tuần hoàn có cửa sổ trượt cố định từ $1.0\text{s}$ đến $1.5\text{s}$ ($16,000 - 24,000$ mẫu âm thanh ở tần số lấy mẫu $16\text{kHz}$) [cite: 26, 28, 50, 51]. Khi có khung âm thanh mới ($32\text{ms} = 512$ mẫu) từ Module 1 đẩy vào, bộ đệm tự động thực hiện cơ chế FIFO đẩy $512$ mẫu cũ nhất ra và nạp $512$ mẫu mới vào với độ phức tạp thời gian đạt mức tối ưu $O(1)$ [cite: 28, 51].
-*   **Log-Mel Spectrogram Extraction:** Toàn bộ dữ liệu trong bộ đệm trượt $1.5\text{s}$ được chuyển đổi từ miền thời gian sang miền tần số thông qua phép biến đổi Fourier thời gian ngắn (STFT) với độ dài cửa sổ phân tích $25\text{ms}$ và bước nhảy $10\text{ms}$. Sau đó, phổ biên độ được đưa qua ma trận bộ lọc Mel gồm $80$ dải tần để trích xuất tensor đặc trưng âm học $X_t \in \mathbb{R}^{T \times 80}$ [cite: 26, 28, 51].
+*   **Log-Mel Spectrogram Extraction:** Toàn bộ dữ liệu trong bộ đệm trượt $1.5\text{s}$ được chuyển đổi từ miền thời gian sang miền tần số thông qua phép biến đổi Fourier thời gian ngắn (STFT) với độ dài cửa sổ phân tích $25\text{ms}$ ($400$ mẫu), bước nhảy $10\text{ms}$ ($160$ mẫu), FFT $512$ điểm trên dải tần **$[0\text{ Hz}, 8000\text{ Hz}]$**. Sau đó, phổ biên độ được đưa qua ma trận bộ lọc Mel gồm $80$ dải tần và cắt căn phải (`log_mel[-129:]`) để trích xuất tensor đặc trưng âm học $X_t \in \mathbb{R}^{1 \times 129 \times 80}$ chuẩn hóa $z$-score (loại bỏ điểm mù 195 ms ở mép phải) [cite: 26, 28, 51].
 
 #### 2.2. Tầng 2: Neural Keyword Classification Core (Lõi nhận diện từ khóa nơ-ron)
-*   **Kiến trúc OpenWakeWord:** Sử dụng kiến trúc mạng nơ-ron tích chập tách biệt chiều sâu (**Depthwise Separable Convolution**) kết hợp các khối nơ-ron Conformer siêu nhỏ [cite: 27, 29, 50, 51]. Trọng số của mô hình được lượng tử hóa chặt chẽ sang định dạng **ONNX int8** giúp giảm kích thước file xuống chỉ còn **~2.5 MB** [cite: 29, 51].
-*   **Ước lượng xác suất nhị phân (Binary Logistic Inference):** Đầu ra của mô hình nơ-ron tại mỗi bước nhảy khung hình là một giá trị xác suất hậu nghiệm $P(\text{WakeWord} \mid X_t) \in [0.0, 1.0]$ biểu thị độ tin cậy từ khóa *"AI Star Light"* vừa xuất hiện trong cửa sổ âm thanh gần nhất [cite: 27, 29, 50, 51]. Quá trình suy luận ONNX được biên dịch tối ưu hóa tập lệnh AVX2 giúp thực thi siêu tốc với độ trễ **$< 3.5\text{ ms} / \text{frame}$** chạy thuần trên CPU [cite: 27, 50, 53].
+*   **Kiến trúc OpenWakeWord:** Sử dụng kiến trúc mạng nơ-ron tích chập tách biệt chiều sâu (**Depthwise Separable Convolution** + Global Pooling) huấn luyện kết hợp giọng tổng hợp và giọng thu âm thực tế (`record_wakeword_samples.py` + `train_module2_openwakeword.py`) [cite: 27, 29, 50, 51]. Trọng số mô hình xuất sang định dạng **ONNX int8** (`models/ai_star_light_openwakeword.onnx`) có kích thước thực tế chỉ **$0.63\text{ MB}$** (`659,734` bytes), đạt `Val Acc = 99.68%` và `Real Neg Stream FP = 0/16` [cite: 29, 51].
+*   **Ước lượng xác suất nhị phân (Binary Logistic Inference):** Đầu ra của mô hình nơ-ron tại mỗi bước nhảy khung hình là một giá trị xác suất hậu nghiệm $P(\text{WakeWord} \mid X_t) \in [0.0, 1.0]$ biểu thị độ tin cậy từ khóa *"AI Star Light"* vừa xuất hiện trong cửa sổ âm thanh gần nhất [cite: 27, 29, 50, 51]. Quá trình suy luận ONNX chạy thuần trên CPU đạt **$2.067\text{ ms/frame}$** toàn pipeline ($0.616\text{ ms}$ suy luận ONNX thuần, KPI $< 3.5\text{ ms/frame}$) [cite: 27, 50, 53].
 
 #### 2.3. Tầng 3: Smoothing & Debounce Controller (Bộ hậu xử lý chống rung nhiễu & Khóa trơ)
-*   **Lọc trung bình trượt thời gian (Temporal Posterior Smoothing):** Để triệt tiêu các gai nhiễu xác suất đột biến (spikes) do tiếng ồn va đập trong phòng họp (tiếng gõ phím cơ, tiếng cười nói ngẫu nhiên) gây ra kích hoạt ảo, hệ thống áp dụng một bộ lọc trung bình trượt qua cửa sổ $K = 4$ khung hình liên tiếp để tính toán xác suất làm mịn $P_{\text{smooth}}(t)$ [cite: 27, 30, 50, 52].
+*   **Lọc trung bình trượt thời gian (Temporal Posterior Smoothing):** Để triệt tiêu các gai nhiễu xác suất đột biến (spikes) do tiếng ồn va đập trong phòng họp (tiếng gõ phím cơ, tiếng cười nói ngẫu nhiên) gây ra kích hoạt ảo mà vẫn giữ phản hồi nhạy, hệ thống áp dụng bộ lọc trung bình trượt qua cửa sổ **$K = 6$ khung hình liên tiếp (`WAKEWORD_HYSTERESIS_MS = 192 ms` = $6 \times 32\text{ ms}$)** để tính toán xác suất làm mịn $P_{\text{smooth}}(t)$ [cite: 27, 30, 50, 52].
 *   **Cơ chế phân ngưỡng kép (Hysteresis Thresholding):** Để đưa ra quyết định thức tỉnh chuẩn xác, hệ thống áp dụng cơ chế ngưỡng kép động: Cờ kích hoạt chỉ được bật lên khi $P_{\text{smooth}}(t) \ge \theta_{\text{start}} = 0.75$ và chỉ được reset trở lại trạng thái sẵn sàng lắng nghe khi xác suất rơi xuống dưới ngưỡng $\theta_{\text{reset}} = 0.40$ [cite: 27, 30, 50, 52].
 *   **Bộ đếm thời gian trơ chống kích hoạt đúp (Refractory Debounce Period):** Khi từ khóa kích hoạt thành công, hệ thống phát sự kiện `EVENT_WAKEUP` đồng thời thiết lập một bộ đếm thời gian trơ $T_{\text{cooldown}} = 2.0\text{s}$ (tương đương với $62$ khung hình ở bước nhảy $32\text{ms}$) [cite: 28, 30, 50, 52]. Trong suốt thời gian này, cờ kích hoạt bị khóa cứng ở trạng thái ẩn để ngăn chặn hiện tượng người dùng kéo dài âm đuôi (ví dụ: *"Star Light ơi...iiii"*) gây kích hoạt lặp [cite: 30, 52].
 
@@ -61,7 +61,7 @@ Trong đó:
 #### 3.2. Ước lượng xác suất hậu nghiệm & Làm mịn chuỗi thời gian
 Mô hình mạng nơ-ron phân loại nhị phân Wake-word $f_\theta$ với bộ tham số trọng số $\theta$ thực hiện ước lượng xác suất xuất hiện từ khóa thô $P_{\text{raw}}(t)$ tại thời điểm $t$ thông qua hàm Sigmoid kích hoạt [cite: 31, 52]:
 $$P_{\text{raw}}(t) = \sigma\big(f_\theta(X_t)\big) = \frac{1}{1 + e^{-f_\theta(X_t)}}$$
-Xác suất hậu nghiệm được làm mịn thời gian để triệt tiêu các gai nhiễu ngẫu nhiên qua cửa sổ trượt bậc $K$ ($K=4$ khung hình liên tiếp) [cite: 32, 52]:
+Xác suất hậu nghiệm được làm mịn thời gian để triệt tiêu các gai nhiễu ngẫu nhiên qua cửa sổ trượt bậc $K$ (**$K=6$ khung hình liên tiếp = $192\text{ ms}$** trong cấu hình triển khai v1.1) [cite: 32, 52]:
 $$P_{\text{smooth}}(t) = \frac{1}{K} \sum_{i=0}^{K-1} P_{\text{raw}}(t - i)$$
 
 #### 3.3. Hàm quyết định kích hoạt kèm Khóa thời gian trơ (Refractory Debounce Rule)
@@ -91,11 +91,11 @@ graph TD
     %% Nodes
     In["<b>INPUT FROM MODULE 1</b><br/>• Enhanced PCM 16kHz Stream<br/>• VAD Speech Frame = TRUE"]:::inputStyle
 
-    T1["<b>TẦNG 1: Sliding Feature Extraction</b><br/>• Circular RingBuffer: Cửa sổ trượt 1.5 giây<br/>• 80-channel Log-Mel Spectrogram<br/>• Khung bước nhảy: 32ms (512 samples)"]:::t1Style
+    T1["<b>TẦNG 1: Sliding Feature Extraction</b><br/>• Circular RingBuffer: Cửa sổ trượt 1.5 giây<br/>• 80-channel Log-Mel Spectrogram [0, 8000] Hz (right-aligned)<br/>• Khung bước nhảy: 32ms (512 samples)"]:::t1Style
 
-    T2["<b>TẦNG 2: OpenWakeWord Neural Classifier</b><br/>• Depthwise Conv + Small Conformer KWS (ONNX int8)<br/>• Tính xác suất nhận diện P(WakeWord | X_t)<br/>• Suy luận CPU siêu nhẹ: < 3.5ms"]:::t2Style
+    T2["<b>TẦNG 2: OpenWakeWord Neural Classifier</b><br/>• Depthwise Separable CNN KWS (ONNX int8, 0.63 MB)<br/>• Tính xác suất nhận diện P(WakeWord | X_t)<br/>• Suy luận CPU siêu nhẹ: 2.07ms (< 3.5ms)"]:::t2Style
 
-    T3["<b>TẦNG 3: Smoothing & Debounce Controller</b><br/>• Moving Average Filter: Làm mịn qua 4 frames<br/>• Hysteresis Threshold: θ_wake = 0.75<br/>• Cooldown Refractory Lockout: 2.0 giây"]:::t3Style
+    T3["<b>TẦNG 3: Smoothing & Debounce Controller</b><br/>• Moving Average Filter: Làm mịn qua K=6 frames (192ms)<br/>• Hysteresis Threshold: θ_wake = 0.75<br/>• Cooldown Refractory Lockout: 2.0 giây (62 frames)"]:::t3Style
 
     Dec{"<b>Wake-word Detected & Cooldown == 0?</b>"}
 

@@ -43,13 +43,13 @@ Module 3 hoạt động theo kiến trúc 3 tầng xử lý nối tiếp:
 
 #### 2.2. Tầng 2: Neural Decoding Backbone (Faster-Whisper CTranslate2 Core)
 * **PhoWhisper Fine-tuned Weights:** Trọng số mô hình được huấn luyện chuyên sâu trên hơn 844 giờ dữ liệu tiếng Việt thực tế từ VinAI, giúp giải quyết triệt để các trường hợp phát âm nhanh, nuốt âm, và giọng địa phương [cite: 14].
-* **CTranslate2 Execution Engine:** Bộ máy suy luận C++ tối ưu hóa bộ nhớ chuyên biệt cho Transformer, hỗ trợ nạp mô hình dạng lượng tử hóa float16 hoặc int8_float16 trên GPU NVIDIA [cite: 14].
-* **Streaming Decoding Strategy:** Áp dụng thuật toán giải mã tham lam (*Greedy Search: $N_{\text{beam}}=1$*) cho luồng streaming liên tục để đạt tốc độ tối đa, và chỉ kích hoạt *Beam Search ($N_{\text{beam}}=3$)* khi câu kết thúc hoàn toàn (*Speech Finalization*) [cite: 14].
+* **CTranslate2 Execution Engine (100% Offline):** Bộ máy suy luận C++ tối ưu hóa bộ nhớ chuyên biệt cho Transformer, nạp mô hình cục bộ (`models/phowhisper-small-ct2/`, kích thước `model.bin` = $922.27\text{ MB}$ đóng gói kèm `tokenizer.json` $2.48\text{ MB}$ với `local_files_only=True`) ở định dạng **`float16`** trên GPU NVIDIA RTX 3050 (đo thực tế trên câu tiếng Việt $5.42\text{ s}$: Partial `beam=1` = $262.06\text{ ms}$, $\text{RTF}=0.0483$; Final `beam=3` = $304.07\text{ ms}$, $\text{RTF}=0.0561$) [cite: 14].
+* **Streaming & Auto End-of-Speech Strategy (v1.1):** Kết hợp growing-buffer partial decoding (*Greedy Search: $N_{\text{beam}}=1$*) kèm ngữ cảnh gợi ý từ vựng chuyên ngành `INITIAL_PROMPT` và tự động chốt câu (*Speech Finalization*, $N_{\text{beam}}=3$) sau **`END_OF_SPEECH_SILENCE_FRAMES = 32` khung im lặng liên tiếp ($1,024\text{ ms}$, tương đương $\sim 1.28\text{ s}$ sau $256\text{ ms}$ VAD hangover)** [cite: 14].
 
-#### 2.3. Tầng 3: Local Agreement Prefix Committer & Vietnamese Normalization
+#### 2.3. Tầng 3: Local Agreement Prefix Committer, Lọc Nhiễu & Vietnamese Normalization
 * **Local Agreement Prefix Alignment:** So sánh hai chuỗi văn bản dự đoán liên tiếp ở khung thời gian $k-1$ và $k$. Chỉ những từ trùng khớp ở phần đầu chuỗi (Longest Common Prefix) mới được coi là ổn định và khóa (*committed*). Phần đuôi còn lại sẽ tiếp tục được cập nhật ở khung tiếp theo, triệt tiêu hiện tượng chữ bị giật/nhảy liên tục trên màn hình [cite: 14].
-* **Vietnamese Diacritics & Punctuation Restoration:** Khôi phục tự động dấu câu (chấm, phẩy, chấm hỏi) và viết hoa chuẩn xác dựa trên mô hình ngôn ngữ nội tại của Whisper Decoder [cite: 14].
-* **Technical Code-Switching Normalization:** Chuẩn hóa các thuật ngữ IT tiếng Anh phát âm theo phong cách người Việt (như *"áp-bi-ai"* $\rightarrow$ API, *"bấc"* $\rightarrow$ bug, *"đì-ploi"* $\rightarrow$ deploy) [cite: 14].
+* **Hallucination & Short-Noise Utterance Filtering:** Chặn tự động các chuỗi bịa chữ boilerplate/lặp `INITIAL_PROMPT` của Whisper (`clean_asr_hallucinations()`) và loại bỏ các câu nhiễu/từ đệm cực ngắn vô nghĩa (vd: `"Đã"`, `"Ch."`, `"Hừ hứ hứ."`, `"Bạn hãy."`) qua `is_noise_or_meaningless_utterance()` trước khi đẩy sang Module 4–6.
+* **Vietnamese Diacritics & Technical Code-Switching Normalization:** Khôi phục tự động viết hoa/khoảng trắng và chuẩn hóa mở rộng các thuật ngữ IT tiếng Anh phiên âm tiếng Việt (như *"áp-bi-ai"* $\rightarrow$ API, *"mê rô xô việt"* $\rightarrow$ Microservices, *"o gi o bi xi"* $\rightarrow$ gRPC, *"rét lai"* $\rightarrow$ deadline, *"sticker i"* $\rightarrow$ Speaker 2, *"tại thống luồng mồm"* $\rightarrow$ hệ thống RooM, *"vram"* $\rightarrow$ VRAM) [cite: 14].
 
 ---
 
@@ -100,9 +100,9 @@ ct2-transformers-converter --model vinai/phowhisper-small \
 | Chỉ số kỹ thuật | PyTorch Nguyên bản (fp16) | CTranslate2 Lượng tử hóa (float16) | Trạng thái hiệu năng |
 | :--- | :---: | :---: | :---: |
 | **Dung lượng VRAM chiếm dụng** | ~2.2 GB - 2.4 GB | **~850 MB - 950 MB** | 🚀 **Giảm 60%** |
-| **Dung lượng đĩa cứng (Disk size)**| ~960 MB | **~480 MB** | 🚀 **Giảm 50%** |
-| **Thời gian suy luận (1.0s audio)** | ~450 ms - 600 ms | **< 120 ms** | 🚀 **Nhanh gấp 4-5 lần** |
-| **Hệ số thời gian thực (RTF)** | ~0.45 - 0.60 | **$\le 0.12$** | 🚀 **Vượt chuẩn Real-time** |
+| **Dung lượng đĩa cứng (Disk size)**| ~960 MB | **922.27 MB (`model.bin`) + 2.48 MB (`tokenizer.json`)** | ✅ **100% Offline** |
+| **Thời gian suy luận (5.42s audio thực)** | ~2.4 s - 3.2 s | **262.06 ms (`beam=1`) / 304.07 ms (`beam=3`)** | 🚀 **Nhanh gấp ~20 lần thực** |
+| **Hệ số thời gian thực (RTF)** | ~0.45 - 0.60 | **0.0483 – 0.0561 ($\le 0.12$)** | 🚀 **Vượt chuẩn Real-time** |
 
 ---
 
