@@ -1,0 +1,290 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>RooM Voice AI – Local Meeting Demo</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- TOP BAR -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <span class="brand-badge">RooM AI v1.1</span>
+        <span id="meeting-title-pill" class="meeting-pill">Đang tải phiên họp...</span>
+        <button id="btn-mic-toggle" class="btn btn-primary" title="Bật/Tắt Micro vào phòng họp">🎙️ Bật Micro</button>
+        <button id="btn-mute" class="btn btn-ghost" title="Tắt tiếng Micro tạm thời" disabled>🔇 Mute</button>
+      </div>
+
+      <div class="topbar-center">
+        <div class="state-strip" title="Vòng đời trạng thái Pipeline">
+          <span id="state-IDLE" class="state-chip active">IDLE</span>
+          <span class="state-arrow">→</span>
+          <span id="state-LISTENING" class="state-chip">LISTENING</span>
+          <span class="state-arrow">→</span>
+          <span id="state-PROCESSING" class="state-chip">PROCESSING</span>
+          <span class="state-arrow">→</span>
+          <span id="state-RESPONDING" class="state-chip">RESPONDING</span>
+        </div>
+      </div>
+
+      <div class="topbar-right">
+        <button class="pill-telemetry" data-modal="modal-telemetry" title="Xem chi tiết Latency & VRAM">
+          <span id="pill-vram">VRAM --/-- GB</span> · <span id="pill-speed">-- tok/s</span>
+        </button>
+        <button class="btn btn-ghost" data-modal="modal-meetings">📁 Phiên họp</button>
+        <button class="btn btn-ghost" data-modal="modal-audio">🎚️ Âm thanh</button>
+        <button class="btn btn-ghost" data-modal="modal-rag">📚 Tri thức RAG</button>
+        <button id="btn-export-md" class="btn btn-ghost" title="Xuất biên bản cuộc họp .md">⬇️ Xuất .md</button>
+      </div>
+    </header>
+
+    <!-- MAIN 2-COLUMN WORKSPACE -->
+    <main class="main-grid">
+      <!-- CỘT TRÁI: VOICE STAGE + LIVE ASR TRANSCRIPT + NLU INSPECTOR + QUICK TEST -->
+      <section class="panel left-panel">
+        <div class="panel-header">
+          <div>
+            <h2>Phụ đề &amp; Nhận diện Ngôn ngữ (Module 1–4)</h2>
+            <p class="subtitle">Audio DSP/VAD + OpenWakeWord + PhoWhisper ASR + PhoBERT-Joint NLU</p>
+          </div>
+          <div class="signal-box">
+            <span id="vad-badge" class="badge badge-muted">Im lặng</span>
+            <div class="vad-meter-wrap" title="Mức năng lượng tín hiệu Micro">
+              <div id="vad-meter-fill" class="vad-meter-fill"></div>
+            </div>
+            <span id="rms-label" class="mono-sm">-60 dBFS</span>
+            <span id="wake-badge" class="badge badge-info hidden">Wake: 0.00</span>
+          </div>
+        </div>
+
+        <div id="transcript-feed" class="feed-scroll">
+          <div class="empty-hint">Chưa có phát ngôn nào. Bấm <b>Bật Micro</b> rồi gọi <code>"AI Star Light"</code> hoặc nhập lệnh ở ô bên dưới.</div>
+        </div>
+
+        <div id="partial-transcript-bar" class="partial-bar hidden">
+          <span class="partial-dot"></span>
+          <span id="partial-speaker" class="speaker-tag">Speaker_1</span>
+          <span id="partial-text" class="partial-text">...</span>
+        </div>
+
+        <div class="composer-bar">
+          <div class="composer-tools">
+            <label class="inline-label">
+              Người nói:
+              <select id="speaker-select" class="select-sm">
+                <option value="Speaker_1">Speaker_1</option>
+                <option value="Speaker_2">Speaker_2</option>
+                <option value="Speaker_3">Speaker_3</option>
+              </select>
+            </label>
+            <button id="btn-manual-wake" class="btn btn-accent-sm" title="Kích hoạt trạng thái LISTENING không cần nói Wake-Word">⚡ Giả lập Wake-Word</button>
+          </div>
+          <form id="text-command-form" class="text-form">
+            <input
+              id="text-command-input"
+              type="text"
+              placeholder="Gõ lệnh test nhanh (vd: Giao cho anh Tuấn tối ưu API gRPC trước 17h chiều nay)..."
+              autocomplete="off"
+            />
+            <button type="submit" class="btn btn-primary">Gửi Test</button>
+          </form>
+        </div>
+      </section>
+
+      <!-- CỘT PHẢI: AI COPILOT CHAT + VOICE OUTPUT & DELIVERABLES/MEMORY TABS -->
+      <section class="right-stack">
+        <!-- NỬA TRÊN: CHAT COPILOT & VOICE OUTPUT (MODULE 6 & 7) -->
+        <div class="panel chat-panel">
+          <div class="panel-header">
+            <div>
+              <h2>Trợ lý Cuộc họp AI &amp; Giọng nói 24kHz (Module 6–7)</h2>
+              <p class="subtitle">Hybrid RAG (BGE-M3 + BM25) + Qwen2.5-3B + Piper VITS Neural TTS</p>
+            </div>
+            <div class="tts-controls">
+              <span id="tts-status-badge" class="badge badge-muted">TTS Sẵn sàng</span>
+              <button id="btn-stop-tts" class="btn btn-danger-sm">⏹ Dừng đọc</button>
+            </div>
+          </div>
+
+          <div id="chat-feed" class="feed-scroll">
+            <div class="empty-hint">Câu trả lời của <b>AI Star Light</b> kèm nguồn tài liệu RAG trích dẫn sẽ xuất hiện tại đây.</div>
+          </div>
+        </div>
+
+        <!-- NỬA DƯỚI: TABS ACTION ITEMS / LỊCH HỌP (F10) & MEMGPT SUMMARY (F9) -->
+        <div class="panel deliverables-panel">
+          <div class="tab-bar">
+            <button class="tab-btn active" data-tab="tab-deliverables">📋 Action Items &amp; Lịch họp <span id="count-actions" class="count-pill">0</span></button>
+            <button class="tab-btn" data-tab="tab-memory">🧠 Bộ nhớ MemGPT &amp; Tóm tắt</button>
+          </div>
+
+          <div id="tab-deliverables" class="tab-pane active">
+            <div class="deliverables-grid">
+              <div>
+                <h3 class="section-label">Action Items (Jira)</h3>
+                <div id="action-list" class="compact-list">
+                  <div class="empty-hint-sm">Chưa có công việc nào được giao.</div>
+                </div>
+              </div>
+              <div>
+                <h3 class="section-label">Lịch họp Follow-up</h3>
+                <div id="schedule-list" class="compact-list">
+                  <div class="empty-hint-sm">Chưa có lịch họp nào được đặt.</div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div id="tab-memory" class="tab-pane">
+            <div class="memory-meta">
+              <div>
+                <span class="meta-label">Chủ đề (Topic Shift):</span>
+                <span id="mem-topic" class="badge badge-info">General Technical Discussion</span>
+              </div>
+              <div class="token-wrap">
+                <span class="meta-label">Token Budget:</span>
+                <div class="token-bar"><div id="token-bar-fill" class="token-bar-fill"></div></div>
+                <span id="token-count-text" class="mono-sm">0 / 3000</span>
+              </div>
+            </div>
+            <div id="speaker-profiles-chips" class="chips-row"></div>
+            <h3 class="section-label">Rolling Summary (Tự động tóm tắt &ge; 70% FIFO)</h3>
+            <div id="rolling-summary-list" class="compact-list">
+              <div class="empty-hint-sm">Chưa kích hoạt tóm tắt trung hạn.</div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- MODAL 1: PHIÊN HỌP & LỊCH SỬ (F1) -->
+  <div id="modal-meetings" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3>📁 Quản lý Phiên họp &amp; Lịch sử</h3>
+        <button class="btn-close" data-close="modal-meetings">✕</button>
+      </div>
+      <div class="modal-body">
+        <form id="new-meeting-form" class="modal-form">
+          <input id="new-meeting-title" type="text" placeholder="Tên cuộc họp mới (vd: Sprint Planning Tuần 46)" />
+          <input id="new-meeting-participants" type="text" value="Speaker_1, Speaker_2" placeholder="Thành viên cách nhau bằng dấu phẩy" />
+          <div class="modal-actions-row">
+            <button type="submit" class="btn btn-primary">+ Tạo Phiên mới</button>
+            <button type="button" id="btn-end-current-meeting" class="btn btn-danger-sm">Kết thúc phiên hiện tại</button>
+          </div>
+        </form>
+        <hr class="divider" />
+        <h4 class="section-label">Danh sách phiên họp đã lưu (SQLite)</h4>
+        <div id="meetings-history-list" class="modal-list"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL 2: CÀI ĐẶT ÂM THANH (F2) -->
+  <div id="modal-audio" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3>🎚️ Cài đặt Micro &amp; Loa (Local Windows)</h3>
+        <button class="btn-close" data-close="modal-audio">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="form-group">
+          <label>Thiết bị Micro đầu vào (16kHz):</label>
+          <select id="audio-input-select" class="input-full"></select>
+        </div>
+        <div class="form-group">
+          <label>Thiết bị Loa đầu ra (24kHz):</label>
+          <select id="audio-output-select" class="input-full"></select>
+        </div>
+        <div class="form-group">
+          <label>Chế độ phát giọng nói AI:</label>
+          <select id="audio-mode-select" class="input-full">
+            <option value="local">Loa máy Local (sounddevice – khuyên dùng)</option>
+            <option value="browser">Loa Trình duyệt (Web Audio API)</option>
+            <option value="mute">Tắt tiếng AI (Chỉ xem chữ)</option>
+          </select>
+        </div>
+        <div class="form-group">
+          <label style="display:flex;align-items:center;gap:8px;cursor:pointer;">
+            <input id="audio-deepfilter-toggle" type="checkbox" checked />
+            <span>Bật khử ồn sâu DeepFilterNet3 (48kHz – tắt để giảm tải CPU / nhạy giọng tự nhiên)</span>
+          </label>
+        </div>
+        <div class="form-group">
+          <label>Độ nhạy Wake-Word "AI Star Light": <code id="audio-wake-val">0.75</code> <small>(Thấp = dễ bắt hơn)</small></label>
+          <input id="audio-wake-threshold" type="range" min="0.45" max="0.90" step="0.05" value="0.75" class="input-full" />
+        </div>
+        <div class="form-group">
+          <label>Tốc độ đọc giọng AI (Module 7): <code id="audio-tts-speed-val">1.00x</code> <small>(Chậm hơn &larr; 1.00x chuẩn rõ &rarr; Nhanh hơn)</small></label>
+          <input id="audio-tts-speed" type="range" min="0.65" max="1.40" step="0.05" value="1.00" class="input-full" />
+        </div>
+        <div class="modal-actions-row">
+          <button id="btn-save-audio" class="btn btn-primary">Lưu &amp; Áp dụng</button>
+          <button id="btn-test-speaker" type="button" class="btn btn-accent-sm">🔊 Thử loa</button>
+          <button id="btn-refresh-audio" class="btn btn-ghost">↻ Quét lại thiết bị</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL 3: KHO TRI THỨC RAG (F11) -->
+  <div id="modal-rag" class="modal-backdrop hidden">
+    <div class="modal-card modal-wide">
+      <div class="modal-header">
+        <h3>📚 Kho Tri thức Hybrid RAG (FAISS BGE-M3 + BM25)</h3>
+        <button class="btn-close" data-close="modal-rag">✕</button>
+      </div>
+      <div class="modal-body">
+        <form id="rag-upload-form" class="modal-form">
+          <div class="rag-top-row">
+            <input id="rag-doc-title" type="text" placeholder="Tiêu đề tài liệu (vd: Quy chuẩn API v2)" />
+            <label class="btn btn-ghost file-btn">
+              📄 Chọn file .txt/.md
+              <input id="rag-file-input" type="file" accept=".txt,.md" hidden />
+            </label>
+          </div>
+          <textarea id="rag-doc-content" rows="4" placeholder="Dán nội dung tài liệu kỹ thuật vào đây để đánh chỉ mục tức thì..."></textarea>
+          <button type="submit" class="btn btn-primary">+ Nạp vào Vector Store</button>
+        </form>
+        <hr class="divider" />
+        <h4 class="section-label">Tài liệu đang lưu trong Hybrid RAG</h4>
+        <div id="rag-docs-list" class="modal-list"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL 4: THÔNG SỐ HIỆU NĂNG & VRAM (F13) -->
+  <div id="modal-telemetry" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3>📊 Thông số Hiệu năng Nghiên cứu &amp; VRAM</h3>
+        <button class="btn-close" data-close="modal-telemetry">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="telemetry-grid">
+          <div class="stat-card"><span>GPU</span><strong id="tel-gpu">--</strong></div>
+          <div class="stat-card"><span>VRAM Sử dụng</span><strong id="tel-vram">-- / -- MB</strong></div>
+          <div class="stat-card"><span>NLU (PhoBERT)</span><strong id="tel-nlu">-- ms</strong></div>
+          <div class="stat-card"><span>Context (MemGPT)</span><strong id="tel-ctx">-- ms</strong></div>
+          <div class="stat-card"><span>Hybrid RAG (BGE-M3)</span><strong id="tel-rag">-- ms</strong></div>
+          <div class="stat-card"><span>Wake-Word Conf</span><strong id="tel-wake">--</strong></div>
+          <div class="stat-card"><span>LLM TTFT</span><strong id="tel-ttft">-- ms</strong></div>
+          <div class="stat-card"><span>LLM Tốc độ</span><strong id="tel-speed">-- tok/s</strong></div>
+          <div class="stat-card"><span>TTS TTFS</span><strong id="tel-ttfs">-- ms</strong></div>
+          <div class="stat-card"><span>Tổng thời gian lượt</span><strong id="tel-total">-- ms</strong></div>
+        </div>
+        <div class="vram-progress-box">
+          <div class="meta-label">Ngân sách VRAM RTX 3050 (Trần 4096 MB) – ASR Compute: <code id="tel-asr-type">float16</code></div>
+          <div class="token-bar"><div id="vram-bar-fill" class="token-bar-fill"></div></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast-container" class="toast-container"></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>
