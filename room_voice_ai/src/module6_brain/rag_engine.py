@@ -12,11 +12,13 @@ Chiến lược Hybrid RAG 3 tầng:
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import math
 import os
 import re
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -81,6 +83,24 @@ DEFAULT_PROJECT_KNOWLEDGE_DOCS = [
         ),
         "metadata": {"category": "audio", "tags": ["webrtc", "deepfilternet", "vad", "aec3"]},
     },
+    {
+        "id": "KB-06",
+        "title": "Danh sách 7 Mô hình AI đang Áp dụng trong Hệ thống RooM",
+        "content": (
+            "Hệ thống RooM đang áp dụng 7 mô hình AI tương ứng cho 7 module: "
+            "(1) Module 1 Tiền xử lý âm thanh: WebRTC APM (AEC3, HPF 80Hz, AGC -18dBFS) + DeepFilterNet3 (48kHz buffered) + Silero VAD v5 (ONNX CPU, 0MB VRAM). "
+            "(2) Module 2 Nhận diện từ khóa 'AI Star Light': Custom OpenWakeWord KWS (Depthwise-Separable Conv + Conformer, ONNX INT8 CPU, 0MB VRAM). "
+            "(3) Module 3 Nhận dạng giọng nói tiếng Việt (ASR): VinAI PhoWhisper-small (Faster-Whisper / CTranslate2 FP16 trên GPU RTX 3050, ~900MB VRAM). "
+            "(4) Module 4 Hiểu ngôn ngữ tự nhiên (NLU): PhoBERT-Joint Meeting NLU (PhoBERT-base-v2 ONNX INT8 CPU, 0MB VRAM). "
+            "(5) Module 5 Quản lý ngữ cảnh: MemGPT Hierarchical Context Manager (CPU Hashing Vectorizer + Greedy Knapsack Token Budget + SQLite Archival Memory, 0MB VRAM). "
+            "(6) Module 6 AI Brain & Hybrid RAG: Qwen2.5-3B-Instruct (GGUF Q4_K_M qua llama.cpp CUDA trên GPU, ~2.2GB VRAM) kết hợp Hybrid RAG (BAAI/bge-m3 Dense trên CPU + BM25 Sparse + RRF). "
+            "(7) Module 7 Tổng hợp giọng nói & Đa phương thức (TTS): Kokoro-82M / Piper VITS Vietnamese ONNX Neural TTS (PCM 24kHz CPU, 0MB VRAM)."
+        ),
+        "metadata": {
+            "category": "models",
+            "tags": ["7_models", "ai_models", "phowhisper", "phobert", "qwen2.5", "bge-m3", "kokoro", "openwakeword", "deepfilternet3"],
+        },
+    },
 ]
 
 
@@ -144,6 +164,7 @@ class DenseSparseHybridRAG:
     _DENSE_MODEL_CACHE: dict[str, Any] = {}
     _CORPUS_EMB_CACHE: dict[tuple[str, ...], np.ndarray] = {}
     _QUERY_EMB_CACHE: dict[str, np.ndarray] = {}
+    _ENCODE_LOCK = threading.Lock()
 
     def __init__(self, rrf_k: int = 60, device: str = "cpu") -> None:
         self.rrf_k = rrf_k
@@ -244,18 +265,38 @@ class DenseSparseHybridRAG:
 
     def _load_faiss_or_fallback(self) -> None:
         try:
-            import importlib
-
-            faiss: Any = importlib.import_module("faiss")
-
             store_dir = Path(settings.RAG_VECTOR_DB_PATH)
             index_file = store_dir / "index.faiss"
             docs_file = store_dir / "documents.json"
+            saved_texts: list[str] | None = None
+
+            if docs_file.exists():
+                saved_docs = json.loads(docs_file.read_text(encoding="utf-8"))
+                if isinstance(saved_docs, list):
+                    existing_ids = {str(d.get("id", "")) for d in self._documents}
+                    extra_docs = [
+                        d
+                        for d in saved_docs
+                        if isinstance(d, dict) and str(d.get("id", "")) not in existing_ids
+                    ]
+                    if extra_docs:
+                        self._documents = list(self._documents) + extra_docs
+                        self.index_documents(self._documents)
+                    saved_texts = [
+                        f"{d.get('title', '')} {d.get('content', '')}".strip()
+                        for d in saved_docs
+                        if isinstance(d, dict)
+                    ]
+
+            import importlib
+
+            faiss: Any = importlib.import_module("faiss")
             if index_file.exists() and index_file.stat().st_size > 0:
-                if docs_file.exists():
-                    saved_docs = json.loads(docs_file.read_text(encoding="utf-8"))
-                    saved_texts = [f"{d.get('title', '')} {d.get('content', '')}".strip() for d in saved_docs]
-                    curr_texts = [f"{d.get('title', '')} {d.get('content', '')}".strip() for d in self._documents]
+                if saved_texts is not None:
+                    curr_texts = [
+                        f"{d.get('title', '')} {d.get('content', '')}".strip()
+                        for d in self._documents
+                    ]
                     if self._documents and saved_texts != curr_texts:
                         return
                 raw_bytes = np.frombuffer(index_file.read_bytes(), dtype=np.uint8)
@@ -287,6 +328,35 @@ class DenseSparseHybridRAG:
         except Exception as e:
             logger.warning(f"[Module6/RAG] Could not persist FAISS index to disk: {e}")
 
+    def _encode_dense_texts(self, texts: list[str]) -> np.ndarray:
+        """Mã hóa văn bản qua BGE-M3 an toàn đa luồng, tự fallback từng câu khi batch lỗi tensor."""
+        assert self._dense_model is not None
+        clean_texts = [t.strip() or "empty" for t in texts]
+        with self._ENCODE_LOCK:
+            if hasattr(self._dense_model, "max_seq_length"):
+                cur_len = getattr(self._dense_model, "max_seq_length", 1024) or 1024
+                self._dense_model.max_seq_length = min(int(cur_len), 1024)
+            try:
+                emb = self._dense_model.encode(
+                    clean_texts,
+                    batch_size=min(4, max(1, len(clean_texts))),
+                    normalize_embeddings=True,
+                    show_progress_bar=False,
+                )
+                return np.asarray(emb, dtype=np.float32)
+            except Exception as batch_err:
+                logger.debug(f"[Module6/RAG] Batch encode fallback per doc: {batch_err}")
+                rows = []
+                for single in clean_texts:
+                    one = self._dense_model.encode(
+                        [single[:4000]],
+                        batch_size=1,
+                        normalize_embeddings=True,
+                        show_progress_bar=False,
+                    )
+                    rows.append(np.asarray(one[0], dtype=np.float32))
+                return np.vstack(rows).astype(np.float32)
+
     # ------------------------------------------------------------------
     # Indexing Documents
     # ------------------------------------------------------------------
@@ -312,11 +382,7 @@ class DenseSparseHybridRAG:
                 if corpus_key in self._CORPUS_EMB_CACHE:
                     embeddings = self._CORPUS_EMB_CACHE[corpus_key]
                 else:
-                    embeddings = self._dense_model.encode(
-                        texts,
-                        normalize_embeddings=True,
-                        show_progress_bar=False,
-                    ).astype(np.float32)
+                    embeddings = self._encode_dense_texts(texts)
                     self._CORPUS_EMB_CACHE[corpus_key] = embeddings
 
                 dim = embeddings.shape[1]
@@ -350,15 +416,8 @@ class DenseSparseHybridRAG:
     # ------------------------------------------------------------------
     # Hybrid Retrieval (Dense + Sparse + RRF)
     # ------------------------------------------------------------------
-    async def retrieve(self, query: str, top_k: int = 3) -> list[dict[str, Any]]:
-        """
-        Thực hiện tìm kiếm lai Dense-Sparse và hợp nhất bằng Reciprocal Rank Fusion.
-        Args:
-            query (str): Câu hỏi/từ khóa truy vấn.
-            top_k (int): Số tài liệu liên quan nhất trả về (mặc định K=3).
-        Returns:
-            list các tài liệu có điểm RRF cao nhất.
-        """
+    def _retrieve_sync(self, query: str, top_k: int = 3) -> list[dict[str, Any]]:
+        """Thực thi tìm kiếm lai Dense + Sparse + RRF đồng bộ (an toàn khi chạy trong executor)."""
         if not self._documents or not query.strip():
             return []
 
@@ -379,6 +438,16 @@ class DenseSparseHybridRAG:
 
         return results
 
+    async def retrieve(self, query: str, top_k: int = 3) -> list[dict[str, Any]]:
+        """
+        Thực hiện tìm kiếm lai Dense-Sparse và hợp nhất bằng Reciprocal Rank Fusion
+        trên worker executor để không làm nghẽn asyncio event loop.
+        """
+        if not self._documents or not query.strip():
+            return []
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(None, self._retrieve_sync, query, top_k)
+
     def _dense_search(self, query: str, k: int) -> list[int]:
         """Tìm kiếm tương đồng Dense Vector."""
         if not self._documents:
@@ -389,11 +458,7 @@ class DenseSparseHybridRAG:
                 if query in self._QUERY_EMB_CACHE:
                     q_emb = self._QUERY_EMB_CACHE[query]
                 else:
-                    q_emb = self._dense_model.encode(
-                        [query],
-                        normalize_embeddings=True,
-                        show_progress_bar=False,
-                    ).astype(np.float32)
+                    q_emb = self._encode_dense_texts([query])
                     self._QUERY_EMB_CACHE[query] = q_emb
                 _, indices = self._faiss_index.search(q_emb, min(k, len(self._documents)))
                 return [int(i) for i in indices[0] if i >= 0]

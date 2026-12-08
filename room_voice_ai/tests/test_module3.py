@@ -93,6 +93,119 @@ def test_code_switching_normalization(asr_engine):
     assert normalized == expected_output
 
 
+def test_code_switching_nov26_real_log_regressions(asr_engine):
+    """Kiểm thử các lỗi phiên âm thực tế từ log vận hành ngày 26/11 (RooM, VRAM, Microservices, gRPC, Speaker 2, deadline)."""
+    s1 = asr_engine.apply_code_switching(
+        "Bạn hãy cho tôi biết tại thống luồng mồm bảy mô hình thì bảy mô hình đó là những mô hình nào."
+    )
+    assert "hệ thống RooM" in s1
+    assert "luồng mồm" not in s1.lower()
+
+    s2 = asr_engine.apply_code_switching(
+        "Bạn hãy nói cho tôi biết phần cứng thực nghiệm gồm những gì trong phân bổ ngành sách đàng nguyên phần cứng và vram."
+    )
+    assert "ngân sách tài nguyên" in s2
+    assert "VRAM" in s2
+
+    s3 = asr_engine.apply_code_switching(
+        "Bạn hải giao dự án sử dụng triết chức mê rô xô việt kết nối các dịch vụ nội bộ và giao thức o gi o bi xi cho bạn sticker i hoàn thiện trong rét lai vào đầu tháng mười hai năm nay nhé."
+    )
+    assert "Bạn hãy giao dự án" in s3
+    assert "kiến trúc Microservices" in s3
+    assert "gRPC" in s3
+    assert "cho Speaker 2" in s3
+    assert "deadline" in s3
+
+    # Đảm bảo tên riêng 'Hải' ở giữa câu không bị đổi nhầm thành 'hãy'
+    assert "anh Hải" in asr_engine.apply_code_switching("Giao cho anh Hải kiểm tra lỗi API")
+    assert "bạn Hải" in asr_engine.apply_code_switching("Nhờ bạn Hải giao dự án cho Tuấn")
+
+
+def test_initial_prompt_passed_to_whisper_and_echo_filtered(asr_engine):
+    """Kiểm thử initial_prompt chuyên ngành được truyền vào Whisper và chống lặp prompt khi gặp nhiễu."""
+    from types import SimpleNamespace
+
+    captured_kwargs: dict[str, object] = {}
+
+    class _DummyWhisper:
+        def transcribe(self, _audio, **kwargs):
+            captured_kwargs.update(kwargs)
+            return [SimpleNamespace(text="kiến trúc Microservices dùng gRPC")], None
+
+    asr_engine.model = _DummyWhisper()
+    decoded = asr_engine._run_whisper_decode(np.ones(1600, dtype=np.float32), beam_size=3, use_vad=True)
+    assert decoded == "kiến trúc Microservices dùng gRPC"
+    assert captured_kwargs.get("initial_prompt") == Module3VietnameseStreamingASR.INITIAL_PROMPT
+
+    # Lặp toàn phần hoặc một phần prompt phải bị lọc rỗng
+    assert Module3VietnameseStreamingASR.clean_asr_hallucinations(Module3VietnameseStreamingASR.INITIAL_PROMPT) == ""
+    assert (
+        Module3VietnameseStreamingASR.clean_asr_hallucinations(
+            "Cuộc họp kỹ thuật hệ thống RooM V2.0: kiến trúc Microservices, gRPC."
+        )
+        == ""
+    )
+    # Nếu Whisper nối đầu prompt với câu nói thật thì chỉ giữ phần câu nói thật
+    assert (
+        Module3VietnameseStreamingASR.clean_asr_hallucinations(
+            "Cuộc họp kỹ thuật hệ thống RooM V2.0: giao cho anh Tuấn kiểm tra API"
+        )
+        == "giao cho anh Tuấn kiểm tra API."
+    )
+    # Câu nói bình thường nhắc tới RooM V2.0 vẫn giữ nguyên
+    assert (
+        Module3VietnameseStreamingASR.clean_asr_hallucinations("Cho tôi biết kiến trúc hệ thống RooM V2.0")
+        == "Cho tôi biết kiến trúc hệ thống RooM V2.0."
+    )
+
+
+def test_offline_ct2_bundle_detection_and_local_files_only(tmp_path, monkeypatch):
+    """Kiểm thử thư mục phowhisper-small-ct2 đã đủ tokenizer.json và truyền local_files_only=True khi nạp."""
+    import importlib
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from configs import settings
+
+    # Xác nhận thư mục thực tế trên đĩa đã đóng gói đủ 3 tệp offline bắt buộc
+    prod_asr_dir = Path(settings.ASR_MODEL_PATH)
+    assert Module3VietnameseStreamingASR._has_complete_local_ct2_bundle(prod_asr_dir) is True
+
+    # Kiểm thử truyền local_files_only=True khi thư mục đủ bộ vs False khi thiếu tokenizer.json
+    complete_dir = tmp_path / "ct2_complete"
+    complete_dir.mkdir()
+    for fname in ("model.bin", "config.json", "tokenizer.json"):
+        (complete_dir / fname).write_bytes(b"ok")
+
+    incomplete_dir = tmp_path / "ct2_incomplete"
+    incomplete_dir.mkdir()
+    for fname in ("model.bin", "config.json"):
+        (incomplete_dir / fname).write_bytes(b"ok")
+
+    captured_calls: list[dict[str, object]] = []
+    real_import = importlib.import_module
+
+    class _SpyWhisperModel:
+        def __init__(self, model_path, **kwargs):
+            captured_calls.append({"model_path": model_path, **kwargs})
+
+    def _fake_import(name: str, package: str | None = None):
+        if name == "faster_whisper":
+            return SimpleNamespace(WhisperModel=_SpyWhisperModel)
+        return real_import(name, package)
+
+    monkeypatch.setattr(importlib, "import_module", _fake_import)
+
+    _asr_offline = Module3VietnameseStreamingASR(model_path=str(complete_dir), device="cpu", compute_type="int8")
+    assert len(captured_calls) == 1
+    assert captured_calls[0]["local_files_only"] is True
+    assert captured_calls[0]["model_path"] == str(complete_dir)
+
+    _asr_partial = Module3VietnameseStreamingASR(model_path=str(incomplete_dir), device="cpu", compute_type="int8")
+    assert len(captured_calls) == 2
+    assert captured_calls[1]["local_files_only"] is False
+
+
 def test_vietnamese_punctuation_and_capitalization(asr_engine):
     """Test 6: Kiểm thử bộ chuẩn hóa chữ cái đầu câu và khoảng trắng."""
     dirty_text = "   hôm nay   phòng họp chúng ta bắt đầu bàn về gRPC.  "
@@ -167,3 +280,39 @@ class TestStreamingTranscriberEventBus:
         result = t._align_prefix("hôm nay trời đẹp")
         assert result == "hôm nay trời đẹp"
         assert t._confirmed_prefix == ""
+
+    @pytest.mark.asyncio
+    async def test_filters_short_meaningless_noise_utterances(self):
+        from src.common.event_bus import EventChannel
+
+        assert StreamingTranscriber.is_noise_or_meaningless_utterance("Đã") is True
+        assert StreamingTranscriber.is_noise_or_meaningless_utterance("Ch.") is True
+        assert StreamingTranscriber.is_noise_or_meaningless_utterance("Hừ hứ hứ.") is True
+        assert StreamingTranscriber.is_noise_or_meaningless_utterance("Bạn hãy.") is True
+        assert StreamingTranscriber.is_noise_or_meaningless_utterance("Dừng") is False
+        assert StreamingTranscriber.is_noise_or_meaningless_utterance("Cảm ơn các em nhá.") is False
+
+        t = StreamingTranscriber(model_path="", device="cpu", session_id="test_noise")
+        published = []
+
+        async def on_transcript(p):
+            published.append(p)
+
+        EventBus.get_instance().subscribe(EventChannel.TRANSCRIPT, on_transcript)
+        t.start_listening()
+        t._audio_buffer = [np.full(16000, 0.1, dtype=np.float32)]
+        t._decode_full_window = lambda _a, _b: "Đã"  # type: ignore[method-assign]
+
+        # Khi tự động EOS gặp từ nhiễu ngắn -> không publish và giữ _listening mở
+        await t.finalize(forced=False)
+        assert len(published) == 0
+        assert t._listening is True
+
+        # Khi hết timeout (forced=True) -> vẫn không publish và đóng _listening
+        t_forced = StreamingTranscriber(model_path="", device="cpu", session_id="test_noise_forced")
+        t_forced.start_listening()
+        t_forced._audio_buffer = [np.full(16000, 0.1, dtype=np.float32)]
+        t_forced._decode_full_window = lambda _a, _b: "Đã"  # type: ignore[method-assign]
+        await t_forced.finalize(forced=True)
+        assert len(published) == 0
+        assert t_forced._listening is False

@@ -31,6 +31,7 @@ import json
 import logging
 import os
 import re
+import time
 import unicodedata
 from collections.abc import AsyncGenerator
 from typing import Any
@@ -52,8 +53,8 @@ _VI_TONE_COMBINING_MAP: dict[str, str] = {
     "\u0323": "6",  # Thanh nặng  (ạ)
 }
 
-# Bảng chuyển đổi cụm phụ âm ghép (Digraphs/Trigraphs) tiếng Việt sang ký hiệu âm vị IPA
-_VI_DIGRAPH_IPA: list[tuple[str, str]] = [
+# Phụ âm đầu tiếng Việt ánh xạ sang IPA chuẩn eSpeak-ng (khớp kokoro-82m-vi.onnx.json)
+_VI_ONSET_IPA: list[tuple[str, str]] = [
     ("ngh", "ŋ"),
     ("ng", "ŋ"),
     ("nh", "ɲ"),
@@ -62,16 +63,85 @@ _VI_DIGRAPH_IPA: list[tuple[str, str]] = [
     ("th", "tʰ"),
     ("ph", "f"),
     ("kh", "x"),
-    ("gh", "ɣ"),
-    ("gi", "z"),
+    ("gh", "ɡ"),
     ("qu", "kw"),
+    ("gi", "z"),
+    ("đ", "ɗ"),
+    ("d", "z"),
+    ("b", "b"),
+    ("c", "k"),
+    ("k", "k"),
+    ("q", "k"),
+    ("g", "ɡ"),
+    ("r", "z"),
+    ("s", "s"),
+    ("x", "s"),
+    ("t", "t\u032a"),  # Âm /t/ răng (dental) phân biệt rõ với /tʰ/ ('th')
+    ("h", "h"),
+    ("l", "l"),
+    ("m", "m"),
+    ("n", "n"),
+    ("p", "p"),
+    ("v", "v"),
 ]
 
-# Bảng chuyển đổi nguyên âm và phụ âm đơn tiếng Việt sang ký hiệu âm vị IPA
-_VI_CHAR_IPA: dict[str, str] = {
+# Bảng nguyên âm/vần đơn lõi tiếng Việt
+_VI_VOWEL_IPA: dict[str, str] = {
+    "iê": "iə",
+    "yê": "iə",
+    "ia": "iə",
+    "uô": "uə",
+    "ua": "uə",
+    "ươ": "ɯə",
+    "ưa": "ɯə",
+    "oo": "ɔ",
+    "ă": "a",
+    "â": "ə",
+    "ơ": "əː",
+    "ê": "e",
+    "e": "ɛ",
+    "ô": "o",
+    "o": "ɔ",
+    "ư": "ɯ",
+    "u": "u",
+    "i": "i",
+    "y": "i",
+}
+
+# Cách đọc chữ cái đơn cho từ viết tắt IT sau chuẩn hóa (vd: "A P I", "G R P C")
+_EN_LETTER_IPA: dict[str, str] = {
+    "a": "ˈə1j",
+    "b": "bˈi1",
+    "c": "sˈi1",
+    "d": "ɗˈi1",
+    "e": "ˈi1",
+    "f": "ˈɛ5p",
+    "g": "zˈi1",
+    "h": "ˈe5t\u032a",
+    "i": "ˈaː1j",
+    "j": "zˈə1j",
+    "k": "kˈə1j",
+    "l": "ˈɛ1o",
+    "m": "ˈɛ1m",
+    "n": "ˈɛ1n",
+    "o": "ˈo1",
+    "p": "pˈi1",
+    "q": "kwˈi1",
+    "r": "ˈaː1",
+    "s": "ˈɛ5t\u032a",
+    "t": "t\u032aˈi1",
+    "u": "ˈi1w",
+    "v": "vˈi1",
+    "w": "vˈi1",
+    "x": "ˈi5k",
+    "y": "ˈi1",
+    "z": "zˈɛ5t\u032a",
+}
+
+_VI_CHAR_FALLBACK_IPA: dict[str, str] = {
+    "g": "ɣ",
     "đ": "ɗ",
     "d": "z",
-    "g": "ɣ",
     "ă": "a",
     "â": "ə",
     "ê": "e",
@@ -188,22 +258,30 @@ class Module7MultimodalOutputGenerator:
         self._ws_clients: set[Any] = set()
         self._ws_server: Any | None = None
 
-        # 2. Pattern tách vế câu theo dấu câu (Punctuation Splitter)
+        # 2. Pattern tách vế câu theo dấu câu (Punctuation Splitter) & Async TTS Worker Queue
         self.clause_pattern = re.compile(r"([^,.:;?!]+[,.:;?!]*)")
         self._stream_sentence_buffers: dict[str, str] = {}
         self._stream_audio_accumulators: dict[str, bytearray] = {}
         self._stream_spoken_flags: dict[str, bool] = {}
+        self._stream_first_audio_ts: dict[str, float] = {}
+        self._tts_epoch: int = 0
+        self._tts_queues: dict[str, asyncio.Queue[tuple[str, int]]] = {}
+        self._tts_workers: dict[str, asyncio.Task[None]] = {}
+        self._tts_first_clause_ms: dict[str, float] = {}
 
         # 3. Khởi tạo Neural TTS Engine Session & Phoneme Map
         self.tts_session: Any | None = None
         self._is_mock_tts = True
         self._model_sample_rate: int = 22050
         self._phoneme_id_map: dict[str, list[int]] = {}
-        self._inference_scales: np.ndarray = np.array([0.667, 1.0, 0.8], dtype=np.float32)
+        self._base_length_scale: float = float(getattr(settings, "TTS_LENGTH_SCALE", 1.40))
+        self.speech_speed: float = 1.0  # 1.0 = nhịp chuẩn rõ chữ (~length_scale 1.40)
+        self._inference_scales: np.ndarray = np.array([0.667, self._base_length_scale, 0.8], dtype=np.float32)
         self._load_tts()
 
-        # 4. Đăng ký nhận sự kiện từ Module 6 (BRAIN_RESPONSE)
+        # 4. Đăng ký nhận sự kiện từ Module 6 (BRAIN_RESPONSE) & PIPELINE_RESET
         self.bus.subscribe(EventChannel.BRAIN_RESPONSE, self._on_brain_response)
+        self.bus.subscribe(EventChannel.PIPELINE_RESET, self._on_pipeline_reset)
 
         logger.info(
             f"[Module 7] Multimodal Output Generator initialized (Session: '{self.session_id}', "
@@ -237,10 +315,13 @@ class Module7MultimodalOutputGenerator:
                     self._model_sample_rate = int(cfg.get("audio", {}).get("sample_rate", 22050))
                     self._phoneme_id_map = cfg.get("phoneme_id_map", {})
                     inf_cfg = cfg.get("inference", {})
+                    cfg_len_scale = float(inf_cfg.get("length_scale", 1.0))
+                    target_len_scale = max(cfg_len_scale, float(getattr(settings, "TTS_LENGTH_SCALE", 1.40)))
+                    self._base_length_scale = target_len_scale
                     self._inference_scales = np.array(
                         [
                             float(inf_cfg.get("noise_scale", 0.667)),
-                            float(inf_cfg.get("length_scale", 1.0)),
+                            target_len_scale / max(self.speech_speed, 0.5),
                             float(inf_cfg.get("noise_w", 0.8)),
                         ],
                         dtype=np.float32,
@@ -300,7 +381,26 @@ class Module7MultimodalOutputGenerator:
         text_clean = re.sub(r"__([^_]+)__", r"\1", text_clean)
         text_clean = re.sub(r"[#*_`]", "", text_clean)
 
-        # 2. Chuẩn hóa thuật ngữ IT & Acronyms
+        # 2. Chuẩn hóa tên mô hình & thuật ngữ IT / Acronyms
+        model_phonetic_map = [
+            (r"\bRooM\s*V2\.0\b", "Rum V hai chấm không"),
+            (r"\bQwen2\.5-3B(?:-Instruct)?\b", "Quen hai phẩy năm ba B"),
+            (r"\bQwen2\.5\b", "Quen hai phẩy năm"),
+            (r"\bBGE-M3\b", "B G E M ba"),
+            (r"\bBM25\b", "B M hai mươi lăm"),
+            (r"\bKokoro-82M\b", "Cô cô rô tám mươi hai M"),
+            (r"\bDeepFilterNet3\b", "Đíp phin tơ nét ba"),
+            (r"\bPhoWhisper-small\b", "Phô uýt pơ"),
+            (r"\bPhoWhisper\b", "Phô uýt pơ"),
+            (r"\bPhoBERT-Joint\b", "Phô bớt"),
+            (r"\bPhoBERT\b", "Phô bớt"),
+            (r"\bOpenWakeWord\b", "Ô pần uếch uớt"),
+            (r"\bMemGPT\b", "Mem G P T"),
+            (r"\bHybrid\s+Edge\b", "Hai bờ rít Ét"),
+        ]
+        for pattern, spoken_form in model_phonetic_map:
+            text_clean = re.sub(pattern, spoken_form, text_clean, flags=re.IGNORECASE)
+
         acronym_map = {
             "API": "A P I",
             "gRPC": "G R P C",
@@ -314,9 +414,48 @@ class Module7MultimodalOutputGenerator:
             "TTS": "T T S",
             "RAG": "R A G",
             "LLM": "L L M",
+            "ONNX": "O N N X",
+            "VAD": "V A D",
+            "KWS": "K W S",
+            "VITS": "V I T S",
+            "AVX2": "A V X hai",
+            "INT8": "in tám",
+            "FP16": "F P mười sáu",
         }
         for acronym, phoneme_text in acronym_map.items():
             text_clean = re.sub(rf"\b{acronym}\b", phoneme_text, text_clean)
+
+        # Chuẩn hóa đơn vị đo lường gắn với số trước khi tách số nguyên/thập phân
+        text_clean = re.sub(
+            r"(\d+(?:[.,]\d+)?)\s*kHz\b",
+            lambda m: f"{_number_to_vietnamese_words(m.group(1))} ki lô héc",
+            text_clean,
+            flags=re.IGNORECASE,
+        )
+        text_clean = re.sub(
+            r"(\d+(?:[.,]\d+)?)\s*Hz\b",
+            lambda m: f"{_number_to_vietnamese_words(m.group(1))} héc",
+            text_clean,
+            flags=re.IGNORECASE,
+        )
+        text_clean = re.sub(
+            r"(\d+(?:[.,]\d+)?)\s*GB\b",
+            lambda m: f"{_number_to_vietnamese_words(m.group(1))} gi ga bai",
+            text_clean,
+            flags=re.IGNORECASE,
+        )
+        text_clean = re.sub(
+            r"(\d+(?:[.,]\d+)?)\s*MB\b",
+            lambda m: f"{_number_to_vietnamese_words(m.group(1))} mê ga bai",
+            text_clean,
+            flags=re.IGNORECASE,
+        )
+        text_clean = re.sub(
+            r"(\d+(?:[.,]\d+)?)\s*ms\b",
+            lambda m: f"{_number_to_vietnamese_words(m.group(1))} mi li giây",
+            text_clean,
+            flags=re.IGNORECASE,
+        )
 
         # 3. Chuẩn hóa tỷ lệ phần trăm: 100% -> một trăm phần trăm
         text_clean = re.sub(
@@ -334,8 +473,7 @@ class Module7MultimodalOutputGenerator:
         text_clean = re.sub(
             r"\b(\d{1,2})[h:](\d{1,2})\b",
             lambda m: (
-                f"{_int_to_vietnamese_words(int(m.group(1)))} giờ "
-                f"{_int_to_vietnamese_words(int(m.group(2)))} phút"
+                f"{_int_to_vietnamese_words(int(m.group(1)))} giờ {_int_to_vietnamese_words(int(m.group(2)))} phút"
             ),
             text_clean,
         )
@@ -366,9 +504,7 @@ class Module7MultimodalOutputGenerator:
     # ------------------------------------------------------------------
     # TẦNG 2 - PATH 1: Chat Formatter Engine (Text Stream)
     # ------------------------------------------------------------------
-    def format_chat_text(
-        self, raw_text: str, action_payload: dict[str, Any] | None = None
-    ) -> str:
+    def format_chat_text(self, raw_text: str, action_payload: dict[str, Any] | None = None) -> str:
         """
         PATH 1: Định dạng văn bản Markdown chuẩn mực hiển thị lên khung Chat.
         Bao gồm bọc thẻ định danh trợ lý, danh sách bullet points và bảng Action Items.
@@ -451,6 +587,140 @@ class Module7MultimodalOutputGenerator:
                 pcm_audio = self._synthesize_clause_to_pcm(normalized)
                 yield remaining_clause, pcm_audio
 
+    def set_tts_speed(self, speed: float) -> float:
+        """Điều chỉnh tốc độ đọc TTS (1.0 = chuẩn rõ ~210 wpm, <1.0 chậm hơn, >1.0 nhanh hơn)."""
+        clamped = max(0.60, min(1.50, float(speed)))
+        self.speech_speed = clamped
+        self._inference_scales[1] = np.float32(self._base_length_scale / clamped)
+        return self.speech_speed
+
+    @staticmethod
+    def _vi_word_to_ipa(word: str) -> str:
+        """
+        Chuyển âm tiết tiếng Việt sang chuỗi âm vị IPA khớp chuẩn eSpeak-ng `vi`
+        của `kokoro-82m-vi.onnx.json` (âm /t̪/ răng, trọng âm trước nguyên âm, thanh 1..6 sau lõi âm tiết).
+        """
+        nfd = unicodedata.normalize("NFD", word.lower())
+        tone = "1"
+        base_chars: list[str] = []
+        for ch in nfd:
+            if ch in _VI_TONE_COMBINING_MAP:
+                tone = _VI_TONE_COMBINING_MAP[ch]
+            else:
+                base_chars.append(ch)
+        s = unicodedata.normalize("NFC", "".join(base_chars))
+        if not s:
+            return ""
+        if s in _EN_LETTER_IPA:
+            return _EN_LETTER_IPA[s]
+
+        # Kiểm tra ký tự hợp lệ cho từ thuần Việt
+        if not re.match(
+            r"^[a-zàáảãạăằắẳẵặâầấẩẫậđèéẻẽẹêềếểễệìíỉĩịòóỏõọôồốổỗộơờớởỡợùúủũụưừứửữựỳýỷỹỵ]+$",
+            s,
+        ):
+            return s
+
+        onset = ""
+        rest = s
+        for orth, ipa in _VI_ONSET_IPA:
+            if rest.startswith(orth):
+                if orth == "gi":
+                    after = rest[2:]
+                    if not after or after.startswith(("ê", "n", "m", "p", "t", "c", "u")):
+                        onset = "z"
+                        rest = "i" + after
+                    else:
+                        onset = "z"
+                        rest = after
+                else:
+                    onset = ipa
+                    rest = rest[len(orth) :]
+                break
+
+        # Âm đệm -u- / -o- (medial glide /w/)
+        medial = ""
+        if onset != "kw" and len(rest) >= 2:
+            if rest[0] == "o" and rest[1] in ("a", "ă", "e"):
+                medial = "w"
+                rest = rest[1:]
+            elif rest[0] == "u" and rest[1] in ("â", "ê", "y", "a", "ă", "ơ"):
+                if not (rest == "ua" or rest.startswith("uô")):
+                    medial = "w"
+                    rest = ("i" + rest[2:]) if rest.startswith("uy") else rest[1:]
+
+        # Phụ âm cuối (Coda)
+        coda = ""
+        if rest.endswith("nh"):
+            coda = "ɲ"
+            rest = rest[:-2]
+        elif rest.endswith("ng"):
+            coda = "ŋ"
+            rest = rest[:-2]
+        elif rest.endswith("ch"):
+            coda = "c"
+            rest = rest[:-2]
+        elif rest.endswith("c"):
+            coda = "k"
+            rest = rest[:-1]
+        elif rest and rest[-1] in ("m", "n", "p", "t"):
+            coda = rest[-1]
+            rest = rest[:-1]
+
+        # Bán nguyên âm cuối (Glide -i/-y, -u/-o)
+        if not coda and len(rest) >= 2:
+            if rest[-1] in ("i", "y") and rest[:-1] in (
+                "a",
+                "ă",
+                "â",
+                "o",
+                "ô",
+                "ơ",
+                "u",
+                "ư",
+                "iê",
+                "yê",
+                "uô",
+                "ươ",
+                "ua",
+                "ưa",
+                "ia",
+            ):
+                if rest.endswith("ay"):
+                    rest = "ă"
+                elif rest.endswith("ây"):
+                    rest = "â"
+                else:
+                    rest = rest[:-1]
+                coda = "j"
+            elif rest[-1] in ("u", "o") and rest[:-1] in ("a", "ă", "â", "e", "ê", "i", "ư", "iê", "yê", "ươ"):
+                tail_ch = rest[-1]
+                if rest.endswith("âu"):
+                    rest = "â"
+                    coda = "w"
+                elif rest.endswith("au"):
+                    rest = "ă"
+                    coda = "w"
+                elif tail_ch == "o" and rest[:-1] in ("a", "e"):
+                    rest = rest[:-1]
+                    coda = "o"
+                else:
+                    rest = rest[:-1]
+                    coda = "w"
+
+        if rest == "a":
+            nuc = "a" if coda in ("ɲ", "c", "ŋ", "k") else "aː"
+        elif rest in _VI_VOWEL_IPA:
+            nuc = _VI_VOWEL_IPA[rest]
+        elif any(ch in _VI_CHAR_FALLBACK_IPA for ch in rest):
+            nuc = "".join(_VI_CHAR_FALLBACK_IPA.get(ch, ch) for ch in rest)
+        else:
+            # Từ ngoại lai không tách vần Việt được -> fallback ký tự an toàn
+            safe_out = "".join(_VI_CHAR_FALLBACK_IPA.get(ch, ch) for ch in s)
+            return f"{safe_out}{tone}"
+
+        return f"{onset}{medial}ˈ{nuc}{tone}{coda}"
+
     def _text_to_phoneme_ids(self, text: str) -> np.ndarray:
         """
         Chuyển đổi văn bản tiếng Việt sang chuỗi mã âm vị IPA (Phoneme IDs) kèm dấu thanh (1..6)
@@ -472,7 +742,6 @@ class Module7MultimodalOutputGenerator:
                     phoneme_ids.extend(pad_ids)
 
             if not re.match(r"\w+", tok):
-                # Dấu câu (, . ? ! : ;)
                 for ch in tok:
                     if ch in id_map:
                         for pid in id_map[ch]:
@@ -480,28 +749,7 @@ class Module7MultimodalOutputGenerator:
                             phoneme_ids.extend(pad_ids)
                 continue
 
-            # Tách dấu thanh tiếng Việt khỏi nguyên âm bằng chuẩn hóa NFD
-            nfd = unicodedata.normalize("NFD", tok)
-            tone = "1"
-            base_chars: list[str] = []
-            for ch in nfd:
-                if ch in _VI_TONE_COMBINING_MAP:
-                    tone = _VI_TONE_COMBINING_MAP[ch]
-                else:
-                    base_chars.append(ch)
-            word_nfc = unicodedata.normalize("NFC", "".join(base_chars))
-
-            # Ánh xạ cụm phụ âm ghép và nguyên âm sang ký hiệu IPA
-            ipa_word = word_nfc
-            for src_di, dst_ipa in _VI_DIGRAPH_IPA:
-                if ipa_word.startswith(src_di):
-                    ipa_word = dst_ipa + ipa_word[len(src_di) :]
-                    break
-            ipa_chars: list[str] = []
-            for ch in ipa_word:
-                ipa_chars.append(_VI_CHAR_IPA.get(ch, ch))
-            ipa_seq = "".join(ipa_chars) + tone
-
+            ipa_seq = self._vi_word_to_ipa(tok)
             for ch in ipa_seq:
                 if ch in id_map:
                     for pid in id_map[ch]:
@@ -545,12 +793,22 @@ class Module7MultimodalOutputGenerator:
                 if raw_audio.ndim == 0:
                     raw_audio = raw_audio.reshape(1)
 
-                # Nội suy tần số lấy mẫu từ Native SR (22,050 Hz) lên chuẩn Studio/WebRTC 24,000 Hz
+                # Nội suy đa pha chất lượng cao từ Native SR (22,050 Hz) lên chuẩn Studio/WebRTC 24,000 Hz
                 if self._model_sample_rate != self.SAMPLE_RATE and len(raw_audio) > 1:
-                    target_len = round(len(raw_audio) * (self.SAMPLE_RATE / float(self._model_sample_rate)))
-                    x_old = np.linspace(0.0, 1.0, len(raw_audio), endpoint=False, dtype=np.float32)
-                    x_new = np.linspace(0.0, 1.0, target_len, endpoint=False, dtype=np.float32)
-                    raw_audio = np.interp(x_new, x_old, raw_audio).astype(np.float32)
+                    try:
+                        import math
+
+                        from scipy.signal import resample_poly  # type: ignore
+
+                        g = math.gcd(self.SAMPLE_RATE, self._model_sample_rate)
+                        up = self.SAMPLE_RATE // g
+                        down = self._model_sample_rate // g
+                        raw_audio = resample_poly(raw_audio, up, down).astype(np.float32)
+                    except Exception:
+                        target_len = round(len(raw_audio) * (self.SAMPLE_RATE / float(self._model_sample_rate)))
+                        x_old = np.linspace(0.0, 1.0, len(raw_audio), endpoint=False, dtype=np.float32)
+                        x_new = np.linspace(0.0, 1.0, target_len, endpoint=False, dtype=np.float32)
+                        raw_audio = np.interp(x_new, x_old, raw_audio).astype(np.float32)
 
                 # Chuẩn hóa biên độ [-1.0, 1.0]
                 max_val = float(np.max(np.abs(raw_audio))) if len(raw_audio) > 0 else 1.0
@@ -667,12 +925,73 @@ class Module7MultimodalOutputGenerator:
         full_pcm = np.concatenate(pcm_parts)
         return (full_pcm * 32767.0).astype(np.int16).tobytes()
 
+    def _get_tts_queue(self, sess_key: str) -> asyncio.Queue[tuple[str, int]]:
+        """Khởi tạo hoặc lấy hàng đợi tổng hợp TTS chạy nền theo session (tách khỏi vòng lặp LLM)."""
+        queue = self._tts_queues.get(sess_key)
+        if queue is None:
+            queue = asyncio.Queue()
+            self._tts_queues[sess_key] = queue
+        worker = self._tts_workers.get(sess_key)
+        if worker is None or worker.done():
+            self._tts_workers[sess_key] = asyncio.create_task(self._tts_worker_loop(sess_key, queue))
+        return queue
+
+    async def _tts_worker_loop(
+        self, sess_key: str, queue: asyncio.Queue[tuple[str, int]]
+    ) -> None:
+        """Worker chạy song song trên CPU executor: tổng hợp VITS từng mệnh đề và stream audio."""
+        try:
+            while True:
+                clause_text, item_epoch = await queue.get()
+                try:
+                    if item_epoch != self._tts_epoch:
+                        continue
+                    t0 = time.perf_counter()
+                    loop = asyncio.get_running_loop()
+                    clause_bytes = await loop.run_in_executor(
+                        None, self._synthesize_text_to_bytes, clause_text
+                    )
+                    if item_epoch != self._tts_epoch or not clause_bytes:
+                        continue
+                    acc = self._stream_audio_accumulators.setdefault(sess_key, bytearray())
+                    acc.extend(clause_bytes)
+                    self._stream_spoken_flags[sess_key] = True
+                    first_ms: float | None = None
+                    if sess_key not in self._stream_first_audio_ts:
+                        self._stream_first_audio_ts[sess_key] = time.monotonic()
+                        first_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                        self._tts_first_clause_ms[sess_key] = first_ms
+                    await self._stream_audio(clause_bytes, mark_final=False, first_clause_ms=first_ms)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.warning(f"[Module 7] Async TTS worker error: {exc}")
+                finally:
+                    queue.task_done()
+        except asyncio.CancelledError:
+            pass
+
+    async def _on_pipeline_reset(self, _payload: Any = None) -> None:
+        """Hủy worker TTS đang chạy và dọn sạch buffer khi người dùng dừng đọc hoặc reset pipeline."""
+        self._tts_epoch += 1
+        for task in list(self._tts_workers.values()):
+            if not task.done():
+                task.cancel()
+        self._tts_workers.clear()
+        self._tts_queues.clear()
+        self._tts_first_clause_ms.clear()
+        self._stream_sentence_buffers.clear()
+        self._stream_audio_accumulators.clear()
+        self._stream_spoken_flags.clear()
+        self._stream_first_audio_ts.clear()
+
     # ------------------------------------------------------------------
     # EventBus Pub/Sub Handler (Tích hợp chuỗi Pipeline)
     # ------------------------------------------------------------------
     async def _on_brain_response(self, payload: BrainResponsePayload) -> None:
-        """Tiếp nhận BrainResponsePayload từ Module 6 và phát sóng đa phương thức theo mệnh đề."""
+        """Tiếp nhận BrainResponsePayload từ Module 6 và phát sóng đa phương thức bất đồng bộ."""
         sess_key = payload.session_id or self.session_id or "default"
+        turn_epoch = self._tts_epoch
         action_obj: dict[str, Any] | None = None
         if payload.action:
             try:
@@ -682,7 +1001,7 @@ class Module7MultimodalOutputGenerator:
                 action_obj = {"raw_action": payload.action}
 
         if payload.is_streaming:
-            # 1. Stream token qua WebSocket
+            # 1. Stream token text qua WebSocket ngay lập tức
             msg = json.dumps(
                 {
                     "type": "text_stream",
@@ -695,23 +1014,42 @@ class Module7MultimodalOutputGenerator:
             )
             await self._broadcast(msg)
 
-            # 2. Tổng hợp và phát TTS ngay khi hoàn thành từng vế câu dấu phẩy/chấm
-            self._stream_sentence_buffers[sess_key] = (
-                self._stream_sentence_buffers.get(sess_key, "") + payload.text
-            )
-            acc = self._stream_audio_accumulators.setdefault(sess_key, bytearray())
-            for ready_clause in self._extract_ready_clauses(sess_key):
-                clause_bytes = self._synthesize_text_to_bytes(ready_clause)
-                if clause_bytes:
-                    acc.extend(clause_bytes)
-                    self._stream_spoken_flags[sess_key] = True
-                    await self._stream_audio(clause_bytes, mark_final=False)
+            # 2. Đẩy các vế câu đã hoàn chỉnh sang worker TTS nền — KHÔNG chặn vòng decode GPU LLM
+            self._stream_sentence_buffers[sess_key] = self._stream_sentence_buffers.get(sess_key, "") + payload.text
+            ready_clauses = self._extract_ready_clauses(sess_key)
+            if ready_clauses:
+                tts_queue = self._get_tts_queue(sess_key)
+                for ready_clause in ready_clauses:
+                    tts_queue.put_nowait((ready_clause, turn_epoch))
         else:
-            # 3. Kết thúc luồng: xử lý phần văn bản dư chưa đọc và phát OutputPayload
+            # 3. Kết thúc luồng: gửi text hoàn chỉnh tức thì, chờ queue mệnh đề đọc xong đúng thứ tự rồi tổng hợp phần dư
             formatted_chat = self.format_chat_text(payload.text, action_payload=action_obj)
+            done_msg = json.dumps(
+                {
+                    "type": "text_stream",
+                    "session_id": payload.session_id,
+                    "token": "",
+                    "markdown": formatted_chat,
+                    "action": action_obj,
+                    "done": True,
+                },
+                ensure_ascii=False,
+            )
+            await self._broadcast(done_msg)
+
+            tts_queue = self._tts_queues.get(sess_key)
+            if tts_queue is not None:
+                # Đảm bảo toàn bộ mệnh đề đang xếp hàng / đang tổng hợp ở worker đều hoàn tất đúng thứ tự
+                await tts_queue.join()
+
+            if self._tts_epoch != turn_epoch:
+                return
+
             rem_buf = self._stream_sentence_buffers.pop(sess_key, "")
             acc = self._stream_audio_accumulators.pop(sess_key, bytearray())
             already_spoken = self._stream_spoken_flags.pop(sess_key, False)
+            first_ts = self._stream_first_audio_ts.pop(sess_key, None)
+            _first_clause_ms = self._tts_first_clause_ms.pop(sess_key, None)
 
             if already_spoken:
                 remaining_text = rem_buf.strip()
@@ -719,7 +1057,11 @@ class Module7MultimodalOutputGenerator:
                 remaining_text = payload.text
 
             normalized_rem = self._normalize_vietnamese_text(remaining_text)
-            if (not normalized_rem or normalized_rem.startswith("{")) and not already_spoken and isinstance(action_obj, dict):
+            if (
+                (not normalized_rem or normalized_rem.startswith("{"))
+                and not already_spoken
+                and isinstance(action_obj, dict)
+            ):
                 act_name: Any = action_obj.get("name", "")
                 raw_args: Any = action_obj.get("arguments")
                 act_args: dict[str, Any] = raw_args if isinstance(raw_args, dict) else {}
@@ -735,24 +1077,28 @@ class Module7MultimodalOutputGenerator:
                 elif not normalized_rem:
                     remaining_text = "Đã hoàn tất xử lý yêu cầu."
 
-            rem_bytes = self._synthesize_text_to_bytes(remaining_text) if remaining_text.strip() else b""
+            rem_bytes = b""
+            rem_first_ms: float | None = None
+            if remaining_text.strip():
+                t0 = time.perf_counter()
+                loop = asyncio.get_running_loop()
+                rem_bytes = await loop.run_in_executor(
+                    None, self._synthesize_text_to_bytes, remaining_text
+                )
+                if not already_spoken and rem_bytes:
+                    rem_first_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+
+            if self._tts_epoch != turn_epoch:
+                return
+
             if rem_bytes:
                 acc.extend(rem_bytes)
             total_audio_bytes = bytes(acc)
 
-            # Gửi thông báo hoàn tất text qua WebSocket
-            done_msg = json.dumps(
-                {
-                    "type": "text_stream",
-                    "session_id": payload.session_id,
-                    "token": "",
-                    "markdown": formatted_chat,
-                    "action": action_obj,
-                    "done": True,
-                },
-                ensure_ascii=False,
-            )
-            await self._broadcast(done_msg)
+            total_dur = len(total_audio_bytes) / float(self.SAMPLE_RATE * 2)
+            rem_dur = len(rem_bytes) / float(self.SAMPLE_RATE * 2)
+            elapsed = (time.monotonic() - first_ts) if (first_ts is not None and already_spoken) else 0.0
+            remaining_playback_sec = max(rem_dur, total_dur - elapsed)
 
             # Phát OutputPayload hoàn chỉnh lên EventBus
             out_payload = OutputPayload(
@@ -761,12 +1107,13 @@ class Module7MultimodalOutputGenerator:
                 audio_bytes=total_audio_bytes,
                 tts_done=True,
                 display_markdown=formatted_chat,
+                remaining_playback_sec=remaining_playback_sec,
             )
             await self.bus.publish(EventChannel.FINAL_OUTPUT, out_payload)
             await self.bus.publish(EventChannel.OUTPUT_READY, out_payload)
 
             if rem_bytes:
-                await self._stream_audio(rem_bytes, mark_final=True)
+                await self._stream_audio(rem_bytes, mark_final=True, first_clause_ms=rem_first_ms)
             elif already_spoken:
                 end_audio_msg = json.dumps(
                     {
@@ -785,23 +1132,27 @@ class Module7MultimodalOutputGenerator:
                 )
 
     async def _stream_audio(
-        self, audio_bytes: bytes, chunk_size: int = 4096, mark_final: bool = True
+        self,
+        audio_bytes: bytes,
+        chunk_size: int = 16384,
+        mark_final: bool = True,
+        first_clause_ms: float | None = None,
     ) -> None:
-        """Gửi các mẩu audio nhỏ mã hóa Base64 qua WebSocket."""
+        """Gửi các gói audio PCM 24kHz mã hóa Base64 qua WebSocket không chặn event loop."""
         for i in range(0, len(audio_bytes), chunk_size):
             chunk = audio_bytes[i : i + chunk_size]
             is_last_chunk = i + chunk_size >= len(audio_bytes)
-            msg = json.dumps(
-                {
-                    "type": "audio_chunk",
-                    "encoding": "pcm_s16le_base64",
-                    "sample_rate": self.SAMPLE_RATE,
-                    "data_b64": base64.b64encode(chunk).decode("ascii"),
-                    "done": mark_final and is_last_chunk,
-                }
-            )
-            await self._broadcast(msg)
-            await asyncio.sleep(0.005)
+            packet: dict[str, Any] = {
+                "type": "audio_chunk",
+                "encoding": "pcm_s16le_base64",
+                "sample_rate": self.SAMPLE_RATE,
+                "data_b64": base64.b64encode(chunk).decode("ascii"),
+                "done": mark_final and is_last_chunk,
+            }
+            if i == 0 and first_clause_ms is not None:
+                packet["tts_ttfs_ms"] = first_clause_ms
+            await self._broadcast(json.dumps(packet))
+            await asyncio.sleep(0)
 
 
 # ---------------------------------------------------------------------------
@@ -809,4 +1160,3 @@ class Module7MultimodalOutputGenerator:
 # ---------------------------------------------------------------------------
 class OutputGenerator(Module7MultimodalOutputGenerator):
     """Alias tương thích hoàn toàn cho OutputGenerator."""
-

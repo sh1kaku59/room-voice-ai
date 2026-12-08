@@ -20,6 +20,7 @@ Chạy:
 
 from __future__ import annotations
 
+import argparse
 import io
 import json
 import logging
@@ -101,6 +102,10 @@ TEMPLATES = {
         ("Bạn {PER} viết báo cáo {TASK} trước {TIME}", ["PER", "TASK", "TIME"]),
         ("Chị {PER} deploy {TASK} trước {TIME}", ["PER", "TASK", "TIME"]),
         ("Action item: {PER} phải hoàn thành {TASK} vào {TIME}", ["PER", "TASK", "TIME"]),
+        ("Tạo ticket trên {TOOL} giao cho {PER} {TASK} trước {TIME}", ["TOOL", "PER", "TASK", "TIME"]),
+        ("Giao cho {PER} cập nhật {TASK} trên {TOOL} vào {TIME}", ["PER", "TASK", "TOOL", "TIME"]),
+        ("Nhờ {PER} mở issue {TASK} trên {TOOL}", ["PER", "TASK", "TOOL"]),
+        ("Giao dự án {TASK} cho {PER} hoàn thiện trước {TIME}", ["TASK", "PER", "TIME"]),
     ],
     "Summarize_Meeting": [
         ("Tóm tắt lại những gì đã bàn", []),
@@ -113,6 +118,8 @@ TEMPLATES = {
         ("Tổng hợp quyết định liên quan đến {TOPIC}", ["TOPIC"]),
         ("Tóm gọn những gì đã bàn về {TOPIC} hôm nay", ["TOPIC"]),
         ("Highlight các action items vừa được đề ra", []),
+        ("Gửi tóm tắt cuộc họp qua {TOOL}", ["TOOL"]),
+        ("Tổng hợp nội dung về {TOPIC} và lưu lên {TOOL}", ["TOPIC", "TOOL"]),
     ],
     "Query_Project_Knowledge": [
         ("Tìm tài liệu về {TOPIC}", ["TOPIC"]),
@@ -125,6 +132,8 @@ TEMPLATES = {
         ("Tra cứu {TOPIC} trong hệ thống", ["TOPIC"]),
         ("Tìm kiếm {TOPIC} trong kho tài liệu", ["TOPIC"]),
         ("Tài liệu về {TOPIC} đã được cập nhật chưa", ["TOPIC"]),
+        ("Tìm tài liệu về {TOPIC} trên {TOOL}", ["TOPIC", "TOOL"]),
+        ("Tra cứu hồ sơ {TOPIC} trong {TOOL}", ["TOPIC", "TOOL"]),
     ],
     "Schedule_Followup": [
         ("Lên lịch họp tiếp theo vào {TIME}", ["TIME"]),
@@ -137,6 +146,8 @@ TEMPLATES = {
         ("Tạo cuộc họp follow-up vào {TIME}", ["TIME"]),
         ("Lên lịch review sprint vào {TIME}", ["TIME"]),
         ("Meeting tiếp theo đặt vào {TIME} nhé", ["TIME"]),
+        ("Đặt lịch cuộc họp trên {TOOL} vào {TIME}", ["TOOL", "TIME"]),
+        ("Lên lịch review sprint qua {TOOL} lúc {TIME}", ["TOOL", "TIME"]),
     ],
     "Explain_Technical_Concept": [
         ("Giải thích {TOPIC} là gì", ["TOPIC"]),
@@ -149,6 +160,7 @@ TEMPLATES = {
         ("Cách implement {TOPIC} trong dự án", ["TOPIC"]),
         ("Ưu điểm của {TOPIC} là gì", ["TOPIC"]),
         ("Hướng dẫn sử dụng {TOPIC}", ["TOPIC"]),
+        ("Hướng dẫn tích hợp {TOPIC} với {TOOL}", ["TOPIC", "TOOL"]),
     ],
     "Chitchat_Clarification": [
         ("Bạn có hiểu không", []),
@@ -184,6 +196,7 @@ SLOT_VALUES = {
         "sáng mai", "chiều mai", "ngày mai", "thứ Hai tuần sau",
         "cuối tuần này", "trước 17h", "trước 12h", "15 phút nữa",
         "30 phút nữa", "1 tiếng nữa", "ngày 15", "tuần sau",
+        "đầu tháng 12 năm nay", "cuối tháng mười hai",
     ],
     "TOPIC": [
         "gRPC", "REST API", "WebSocket", "Docker", "Kubernetes",
@@ -217,16 +230,17 @@ def text_to_bio_labels(
 ) -> tuple[list[str], list[str]]:
     """
     Chuyển text + slot dict → tokens + BIO labels.
-    Sử dụng word-level tokenization đơn giản.
+    Sử dụng word-level tokenization đơn giản và bóc dấu câu ở biên từ (vd: '{PER}:').
     """
     words = text.lower().split()
+    clean_words = [w.strip(" ,.;:!?\"'()") for w in words]
     labels = ["O"] * len(words)
 
     for slot_type, slot_value in slots.items():
-        slot_words = slot_value.lower().split()
-        # Tìm vị trí slot trong words
-        for i in range(len(words) - len(slot_words) + 1):
-            if words[i:i + len(slot_words)] == slot_words:
+        slot_words = [w.strip(" ,.;:!?\"'()") for w in slot_value.lower().split()]
+        # Tìm vị trí slot trong clean_words
+        for i in range(len(clean_words) - len(slot_words) + 1):
+            if clean_words[i:i + len(slot_words)] == slot_words:
                 labels[i] = f"B-{slot_type}"
                 for j in range(1, len(slot_words)):
                     if i + j < len(labels):
@@ -287,8 +301,11 @@ def build_joint_model(num_intents: int = 6, num_slots: int = 11):
 
         def __init__(self, model_name: str, num_intents: int = num_intents, num_slots: int = num_slots):
             super().__init__()
-            # Shared encoder
-            self.bert = AutoModel.from_pretrained(model_name)
+            # Shared encoder (ưu tiên nạp offline từ HF cache nếu đã tải sẵn)
+            try:
+                self.bert = AutoModel.from_pretrained(model_name, local_files_only=True)
+            except Exception:
+                self.bert = AutoModel.from_pretrained(model_name)
             hidden_size = self.bert.config.hidden_size  # 768 cho phobert-base-v2
 
             # Intent classification head – dùng [CLS] token
@@ -329,69 +346,105 @@ def build_joint_model(num_intents: int = 6, num_slots: int = 11):
 # STEP 3: Training Loop
 # ─────────────────────────────────────────────────────────────────────────────
 
+def _preencode_samples(
+    samples: list[dict],
+    tokenizer: Any,
+    max_length: int = 64,
+) -> list[dict]:
+    """Mã hóa sẵn input_ids & attention_mask một lần duy nhất để tăng tốc vòng lặp epoch."""
+    encoded_list: list[dict] = []
+    for sample in samples:
+        enc = tokenizer(
+            sample["text"],
+            max_length=max_length,
+            padding=False,
+            truncation=True,
+        )
+        token_ids: list[int] = list(enc["input_ids"])
+        attn_mask: list[int] = list(enc["attention_mask"])
+        raw_slot_ids: list[int] = sample["slot_ids"]
+        aligned_slots: list[int] = [0, *raw_slot_ids[: max_length - 2], 0]
+        encoded_list.append(
+            {
+                "input_ids": token_ids,
+                "attention_mask": attn_mask,
+                "intent_id": sample["intent_id"],
+                "aligned_slots": aligned_slots,
+                "seq_len": max(len(token_ids), len(aligned_slots)),
+            }
+        )
+    return encoded_list
+
+
 def collate_batch(
     samples: list[dict],
-    tokenizer,
+    tokenizer: Any,
     max_length: int = 64,
 ) -> dict:
-    """Tạo batch tensors từ list samples."""
+    """Tạo batch tensors với dynamic padding theo độ dài lớn nhất trong batch (giữ nguyên gióng hàng BIO)."""
     import torch as _torch
 
     torch: Any = _torch
-    all_input_ids    = []
-    all_attn_mask    = []
-    all_intent_ids   = []
-    all_slot_ids     = []
+    pad_id = tokenizer.pad_token_id if getattr(tokenizer, "pad_token_id", None) is not None else 1
 
-    for sample in samples:
-        text = sample["text"]
-        enc = tokenizer(
-            text,
-            max_length=max_length,
-            padding="max_length",
-            truncation=True,
-            return_tensors="pt",
-        )
-        input_ids   = enc["input_ids"][0]
-        attn_mask   = enc["attention_mask"][0]
+    encoded = samples if (samples and "input_ids" in samples[0]) else _preencode_samples(samples, tokenizer, max_length)
+    batch_len = min(max_length, max(item["seq_len"] for item in encoded))
 
-        # Align slot labels với tokenized length
-        raw_slot_ids = sample["slot_ids"]
-        seq_len = len(input_ids)
-        # Pad/truncate slot labels: [CLS]=O, tokens..., [SEP]=O, PAD=O
-        aligned_slots = [0]  # [CLS] = O
-        for sid in raw_slot_ids[:max_length - 2]:
-            aligned_slots.append(sid)
-        aligned_slots.append(0)  # [SEP] = O
-        # Pad
-        while len(aligned_slots) < seq_len:
-            aligned_slots.append(-100)  # ignore index
-        aligned_slots = aligned_slots[:seq_len]
+    all_input_ids = []
+    all_attn_mask = []
+    all_intent_ids = []
+    all_slot_ids = []
 
-        all_input_ids.append(input_ids)
-        all_attn_mask.append(attn_mask)
-        all_intent_ids.append(sample["intent_id"])
-        all_slot_ids.append(torch.tensor(aligned_slots, dtype=torch.long))
+    for item in encoded:
+        ids = item["input_ids"][:batch_len]
+        mask = item["attention_mask"][:batch_len]
+        slots = item["aligned_slots"][:batch_len]
+
+        if len(ids) < batch_len:
+            ids = ids + [pad_id] * (batch_len - len(ids))
+            mask = mask + [0] * (batch_len - len(mask))
+        if len(slots) < batch_len:
+            slots = slots + [-100] * (batch_len - len(slots))
+
+        all_input_ids.append(torch.tensor(ids, dtype=torch.long))
+        all_attn_mask.append(torch.tensor(mask, dtype=torch.long))
+        all_intent_ids.append(item["intent_id"])
+        all_slot_ids.append(torch.tensor(slots, dtype=torch.long))
 
     return {
-        "input_ids":    torch.stack(all_input_ids),
+        "input_ids": torch.stack(all_input_ids),
         "attention_mask": torch.stack(all_attn_mask),
-        "intent_ids":   torch.tensor(all_intent_ids, dtype=torch.long),
-        "slot_ids":     torch.stack(all_slot_ids),
+        "intent_ids": torch.tensor(all_intent_ids, dtype=torch.long),
+        "slot_ids": torch.stack(all_slot_ids),
     }
+
+
+def _make_length_bucketed_batches(encoded_data: list[dict], batch_size: int) -> list[list[dict]]:
+    """Tạo các batch có độ dài tương đồng (length bucketing) rồi xáo trộn thứ tự batch để giảm padding thừa."""
+    shuffled = list(encoded_data)
+    random.shuffle(shuffled)
+    bucket_size = batch_size * 8
+    batches: list[list[dict]] = []
+    for start in range(0, len(shuffled), bucket_size):
+        bucket = sorted(shuffled[start : start + bucket_size], key=lambda item: item["seq_len"])
+        for i in range(0, len(bucket), batch_size):
+            batches.append(bucket[i : i + batch_size])
+    random.shuffle(batches)
+    return batches
 
 
 def train_joint_model(
     dataset: list[dict],
     model_name: str = "vinai/phobert-base-v2",
-    num_epochs: int = 6,
+    num_epochs: int = 8,
     batch_size: int = 32,
-    lr: float = 2e-5,
+    lr: float = 3e-5,
     alpha: float = 0.5,  # Joint loss weight (spec §3.4)
 ):
     """
     Fine-tune PhoBERT-Joint với Joint Multi-Task Loss.
     L_joint = α * L_intent + (1-α) * L_slot   (α=0.5 theo spec)
+    Lưu checkpoint tốt nhất theo đồng thời (Val Intent Acc, Val Entity BIO Acc, -Val Joint Loss).
     """
     import torch as _torch
     import transformers as _transformers
@@ -401,12 +454,20 @@ def train_joint_model(
     torch: Any = _torch
     transformers_mod: Any = _transformers
     AutoTokenizer: Any = transformers_mod.AutoTokenizer
-    device = torch.device("cpu")  # CPU-only theo spec Module 4
-    logger.info(f"[Train] Device: {device}")
+    random.seed(42)
+    np.random.seed(42)
+    torch.manual_seed(42)
 
-    # Load tokenizer
-    logger.info(f"[Train] Loading tokenizer from {model_name}...")
-    tokenizer = AutoTokenizer.from_pretrained(model_name, use_fast=False)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    logger.info(f"[Train] Device: {device} (batch_size={batch_size}, lr={lr}, epochs={num_epochs})")
+
+    # Load tokenizer (ưu tiên thư mục cục bộ nếu đã tồn tại)
+    if TOKENIZER_DIR.exists() and (TOKENIZER_DIR / "vocab.txt").exists():
+        logger.info(f"[Train] Loading local tokenizer from {TOKENIZER_DIR}...")
+        tokenizer = AutoTokenizer.from_pretrained(str(TOKENIZER_DIR), use_fast=False)
+    else:
+        logger.info(f"[Train] Loading tokenizer from {model_name}...")
+        tokenizer = AutoTokenizer.from_pretrained(model_name, use_fast=False)
 
     # Build model
     logger.info("[Train] Building PhoBERT-Joint model...")
@@ -420,41 +481,42 @@ def train_joint_model(
         num_slots=len(SLOT_LABELS),
     ).to(device)
 
-    # Split train/val (90/10)
+    # Split train/val (90/10) và pre-encode một lần
     split = int(len(dataset) * 0.9)
-    train_data = dataset[:split]
-    val_data   = dataset[split:]
+    train_data = _preencode_samples(dataset[:split], tokenizer)
+    val_data = _preencode_samples(dataset[split:], tokenizer)
     logger.info(f"[Train] Train: {len(train_data)} | Val: {len(val_data)}")
 
-    # Optimizer
+    # Optimizer & Linear decay schedule
     optimizer = AdamW(model.parameters(), lr=lr, weight_decay=0.01)
 
     # Loss functions
     intent_loss_fn = nn.CrossEntropyLoss()
-    slot_loss_fn   = nn.CrossEntropyLoss(ignore_index=-100)
+    slot_loss_fn = nn.CrossEntropyLoss(ignore_index=-100)
 
-    best_val_acc = 0.0
+    best_score: tuple[float, float, float] = (-1.0, -1.0, float("-inf"))
+    val_batches = [val_data[j : j + batch_size] for j in range(0, len(val_data), batch_size)]
 
     for epoch in range(num_epochs):
+        t_epoch = time.perf_counter()
         model.train()
         epoch_loss = 0.0
-        random.shuffle(train_data)
+        train_batches = _make_length_bucketed_batches(train_data, batch_size)
 
-        for i in range(0, len(train_data), batch_size):
-            batch_samples = train_data[i:i + batch_size]
+        for batch_samples in train_batches:
             batch = collate_batch(batch_samples, tokenizer)
 
-            input_ids    = batch["input_ids"].to(device)
-            attn_mask    = batch["attention_mask"].to(device)
-            intent_ids   = batch["intent_ids"].to(device)
-            slot_ids     = batch["slot_ids"].to(device)
+            input_ids = batch["input_ids"].to(device)
+            attn_mask = batch["attention_mask"].to(device)
+            intent_ids = batch["intent_ids"].to(device)
+            slot_ids = batch["slot_ids"].to(device)
 
             # Forward pass
             intent_logits, slot_logits = model(input_ids, attn_mask)
 
             # Joint Multi-Task Loss (spec §3.4): L = α*L_intent + (1-α)*L_slot
             l_intent = intent_loss_fn(intent_logits, intent_ids)
-            l_slot   = slot_loss_fn(
+            l_slot = slot_loss_fn(
                 slot_logits.view(-1, len(SLOT_LABELS)),
                 slot_ids.view(-1),
             )
@@ -467,40 +529,74 @@ def train_joint_model(
 
             epoch_loss += loss.item()
 
-        # Validation
+        # Validation (đánh giá cả Intent Acc, Slot Acc, Entity BIO Acc và Val Joint Loss)
         model.eval()
         correct_intent = 0
-        total = 0
-        with torch.no_grad():
-            for j in range(0, len(val_data), batch_size):
-                vbatch = collate_batch(val_data[j:j + batch_size], tokenizer)
-                vi_logits, _ = model(
-                    vbatch["input_ids"].to(device),
-                    vbatch["attention_mask"].to(device),
-                )
-                preds = vi_logits.argmax(dim=-1)
-                correct_intent += (preds == vbatch["intent_ids"].to(device)).sum().item()
-                total += len(vbatch["intent_ids"])
+        total_intents = 0
+        correct_slots = 0
+        total_slots = 0
+        correct_entities = 0
+        total_entities = 0
+        val_loss_sum = 0.0
 
-        val_acc = correct_intent / max(total, 1)
-        avg_loss = epoch_loss / max(len(train_data) // batch_size, 1)
+        with torch.no_grad():
+            for v_samples in val_batches:
+                vbatch = collate_batch(v_samples, tokenizer)
+                v_in = vbatch["input_ids"].to(device)
+                v_mask = vbatch["attention_mask"].to(device)
+                v_intent = vbatch["intent_ids"].to(device)
+                v_slot = vbatch["slot_ids"].to(device)
+
+                vi_logits, vs_logits = model(v_in, v_mask)
+                vl_intent = intent_loss_fn(vi_logits, v_intent)
+                vl_slot = slot_loss_fn(vs_logits.view(-1, len(SLOT_LABELS)), v_slot.view(-1))
+                val_loss_sum += (alpha * vl_intent + (1 - alpha) * vl_slot).item()
+
+                intent_preds = vi_logits.argmax(dim=-1)
+                correct_intent += (intent_preds == v_intent).sum().item()
+                total_intents += len(v_intent)
+
+                slot_preds = vs_logits.argmax(dim=-1)
+                valid_mask = v_slot != -100
+                correct_slots += ((slot_preds == v_slot) & valid_mask).sum().item()
+                total_slots += valid_mask.sum().item()
+
+                entity_mask = v_slot > 0
+                correct_entities += ((slot_preds == v_slot) & entity_mask).sum().item()
+                total_entities += entity_mask.sum().item()
+
+        val_intent_acc = correct_intent / max(total_intents, 1)
+        val_slot_acc = correct_slots / max(total_slots, 1)
+        val_entity_acc = correct_entities / max(total_entities, 1)
+        val_loss = val_loss_sum / max(len(val_batches), 1)
+        avg_loss = epoch_loss / max(len(train_batches), 1)
+        elapsed_s = time.perf_counter() - t_epoch
+
         logger.info(
-            f"[Epoch {epoch+1:02d}/{num_epochs}] Loss={avg_loss:.4f} | "
-            f"Val Intent Acc={val_acc:.4f}"
+            f"[Epoch {epoch+1:02d}/{num_epochs}] ({elapsed_s:.1f}s) "
+            f"TrainLoss={avg_loss:.4f} | ValLoss={val_loss:.4f} | "
+            f"IntentAcc={val_intent_acc:.4f} | SlotAcc={val_slot_acc:.4f} | EntityBIOAcc={val_entity_acc:.4f}"
         )
 
-        # Save best checkpoint
-        if val_acc > best_val_acc:
-            best_val_acc = val_acc
+        # Save best checkpoint theo (IntentAcc, EntityBIOAcc, -ValLoss) để tiếp tục tối ưu Slot Head khi Intent đạt 100%
+        score = (round(val_intent_acc, 4), round(val_entity_acc, 4), -val_loss)
+        if score > best_score:
+            best_score = score
             MODEL_DIR.mkdir(parents=True, exist_ok=True)
             torch.save(model.state_dict(), CHECKPOINT)
-            logger.info(f"  → Saved best checkpoint (acc={best_val_acc:.4f})")
+            logger.info(
+                f"  → Saved best checkpoint (Intent={val_intent_acc:.4f}, "
+                f"EntityBIO={val_entity_acc:.4f}, ValLoss={val_loss:.4f})"
+            )
 
-    logger.info(f"[Train] ✅ Training complete. Best Val Intent Acc: {best_val_acc:.4f}")
+    logger.info(
+        f"[Train] ✅ Training complete. Best Intent={best_score[0]:.4f}, "
+        f"EntityBIO={best_score[1]:.4f}, ValLoss={-best_score[2]:.4f}"
+    )
 
-    # Load best model
-    model.load_state_dict(torch.load(CHECKPOINT, map_location=device))
-    # Save tokenizer
+    # Load best model trên CPU sẵn sàng cho Export ONNX
+    model.cpu()
+    model.load_state_dict(torch.load(CHECKPOINT, map_location="cpu"))
     if tokenizer is not None:
         tokenizer.save_pretrained(TOKENIZER_DIR)
         logger.info(f"[Train] Tokenizer saved → {TOKENIZER_DIR}")
@@ -513,19 +609,28 @@ def train_joint_model(
 # ─────────────────────────────────────────────────────────────────────────────
 
 def export_to_onnx(model, tokenizer, onnx_path: Path):
-    """Export PyTorch model → ONNX."""
+    """Export PyTorch model → ONNX float32 đơn tệp (tương thích opset 14 + dynamic_axes)."""
     import torch as _torch
 
     torch: Any = _torch
-    model.eval()
+    model.cpu().eval()
     ONNX_PATH.parent.mkdir(parents=True, exist_ok=True)
+    onnx_path.parent.mkdir(parents=True, exist_ok=True)
+
+    # Xóa tệp dữ liệu rời cũ (nếu có từ các lần export dynamo cũ) để tránh nhầm lẫn khi quantize
+    for stale_path in (
+        onnx_path.with_name(onnx_path.name + ".data"),
+        onnx_path.with_name(onnx_path.stem + "-inferred.onnx"),
+    ):
+        if stale_path.exists():
+            stale_path.unlink()
 
     # Dummy input
     dummy_text = "Giao cho anh Tuấn kiểm tra lỗi API"
     enc = tokenizer(dummy_text, return_tensors="pt", max_length=64,
                     padding="max_length", truncation=True)
-    dummy_input_ids  = enc["input_ids"]
-    dummy_attn_mask  = enc["attention_mask"]
+    dummy_input_ids = enc["input_ids"]
+    dummy_attn_mask = enc["attention_mask"]
 
     logger.info(f"[ONNX] Exporting model → {onnx_path} ...")
     with torch.no_grad():
@@ -536,27 +641,39 @@ def export_to_onnx(model, tokenizer, onnx_path: Path):
             input_names=["input_ids", "attention_mask"],
             output_names=["intent_logits", "slot_logits"],
             dynamic_axes={
-                "input_ids":      {0: "batch", 1: "seq_len"},
+                "input_ids": {0: "batch", 1: "seq_len"},
                 "attention_mask": {0: "batch", 1: "seq_len"},
-                "intent_logits":  {0: "batch"},
-                "slot_logits":    {0: "batch", 1: "seq_len"},
+                "intent_logits": {0: "batch"},
+                "slot_logits": {0: "batch", 1: "seq_len"},
             },
             opset_version=14,
             do_constant_folding=True,
+            dynamo=False,
         )
     logger.info(f"[ONNX] ✅ Exported → {onnx_path}")
 
 
 def quantize_onnx_int8(onnx_fp32: Path, onnx_int8: Path):
-    """Quantize ONNX float32 → int8 (~115MB target)."""
+    """Quantize ONNX float32 → int8 (~130MB), an toàn với đường dẫn Unicode trên Windows."""
+    import shutil
+    import tempfile
+
     from onnxruntime.quantization import QuantType, quantize_dynamic  # type: ignore
 
     logger.info(f"[ONNX-INT8] Quantizing {onnx_fp32.name} → {onnx_int8.name} ...")
-    quantize_dynamic(
-        model_input=str(onnx_fp32),
-        model_output=str(onnx_int8),
-        weight_type=QuantType.QInt8,
-    )
+    # onnx.shape_inference.infer_shapes_path (C++) không ghi được tệp trên đường dẫn chứa ký tự Unicode Windows
+    # nên thực hiện lượng tử hóa trong thư mục tạm ASCII rồi sao chép kết quả về đích.
+    with tempfile.TemporaryDirectory(prefix="room_nlu_quant_") as tmp_dir:
+        tmp_in = Path(tmp_dir) / "model_fp32.onnx"
+        tmp_out = Path(tmp_dir) / "model_int8.onnx"
+        shutil.copy2(onnx_fp32, tmp_in)
+        quantize_dynamic(
+            model_input=str(tmp_in),
+            model_output=str(tmp_out),
+            weight_type=QuantType.QInt8,
+        )
+        onnx_int8.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(tmp_out, onnx_int8)
     size_mb = onnx_int8.stat().st_size / (1024 * 1024)
     logger.info(f"[ONNX-INT8] ✅ Quantized → {onnx_int8} ({size_mb:.1f} MB)")
 
@@ -582,22 +699,34 @@ def validate_onnx_inference(onnx_path: Path, tokenizer):
 
     test_cases = [
         ("Giao cho anh Tuấn kiểm tra lỗi API trước 5h chiều", "Assign_Action_Item"),
+        ("Tạo ticket trên Jira giao cho Minh sửa bug login trước 5h chiều nay", "Assign_Action_Item"),
         ("Tóm tắt cuộc họp hôm nay", "Summarize_Meeting"),
         ("Tìm tài liệu về gRPC trong hệ thống", "Query_Project_Knowledge"),
+        ("Tìm tài liệu về microservices trên Confluence", "Query_Project_Knowledge"),
         ("Lên lịch họp vào chiều mai", "Schedule_Followup"),
+        ("Đặt lịch cuộc họp trên Google Meet vào sáng mai", "Schedule_Followup"),
         ("Giải thích WebSocket là gì", "Explain_Technical_Concept"),
         ("Mọi người có câu hỏi không", "Chitchat_Clarification"),
     ]
+
+    # Warmup 1 lượt để không tính cold-start vào latency trung bình
+    warmup_enc = tokenizer(test_cases[0][0], return_tensors="np", max_length=64, truncation=True)
+    session.run(
+        None,
+        {
+            "input_ids": warmup_enc["input_ids"].astype(np.int64),
+            "attention_mask": warmup_enc["attention_mask"].astype(np.int64),
+        },
+    )
 
     logger.info("\n[Validate] === ONNX INFERENCE VALIDATION ===")
     latencies = []
     correct = 0
 
     for text, expected_intent in test_cases:
-        enc = tokenizer(text, return_tensors="np", max_length=64,
-                        padding="max_length", truncation=True)
+        enc = tokenizer(text, return_tensors="np", max_length=64, truncation=True)
         input_feed = {
-            "input_ids":      enc["input_ids"].astype(np.int64),
+            "input_ids": enc["input_ids"].astype(np.int64),
             "attention_mask": enc["attention_mask"].astype(np.int64),
         }
 
@@ -607,16 +736,24 @@ def validate_onnx_inference(onnx_path: Path, tokenizer):
         latencies.append(latency_ms)
 
         intent_arr: np.ndarray = np.asarray(raw_outs[0])
+        slot_arr: np.ndarray = np.asarray(raw_outs[1])[0]
         pred_intent_id = int(np.argmax(intent_arr[0]))
-        pred_intent    = ID2INTENT[pred_intent_id]
-        is_correct     = pred_intent == expected_intent
+        pred_intent = ID2INTENT[pred_intent_id]
+        is_correct = pred_intent == expected_intent
         if is_correct:
             correct += 1
 
+        words = text.split()
+        bio_tags = [
+            f"{w}:{ID2SLOT[int(np.argmax(slot_arr[idx + 1]))]}"
+            for idx, w in enumerate(words)
+            if idx + 1 < len(slot_arr) and int(np.argmax(slot_arr[idx + 1])) != 0
+        ]
+
         status = "✅" if is_correct else "❌"
         logger.info(
-            f"  {status} [{latency_ms:5.1f}ms] '{text[:40]}...'\n"
-            f"       Pred: {pred_intent} | Expected: {expected_intent}"
+            f"  {status} [{latency_ms:5.1f}ms] '{text[:50]}'\n"
+            f"       Pred: {pred_intent} | Expected: {expected_intent} | Neural BIO: {bio_tags}"
         )
 
     avg_lat = float(np.mean(latencies))
@@ -628,11 +765,13 @@ def validate_onnx_inference(onnx_path: Path, tokenizer):
     logger.info(f"  Avg Latency     : {avg_lat:.2f} ms  (KPI ≤ 35ms)")
     logger.info(f"  Latency KPI     : {'✅ ĐẠT' if kpi_lat else '❌ KHÔNG ĐẠT'}")
 
-    # Copy int8 model to primary ONNX path
+    # Deploy int8 model sang primary ONNX path và dọn tệp tạm trung gian
     import shutil
+
     if ONNX_INT8.exists():
         shutil.copy2(ONNX_INT8, ONNX_PATH)
-        logger.info(f"\n[Deploy] ✅ Copied int8 model → {ONNX_PATH}")
+        ONNX_INT8.unlink()
+        logger.info(f"\n[Deploy] ✅ Deployed int8 model → {ONNX_PATH}")
     return kpi_lat, avg_lat, acc
 
 
@@ -640,7 +779,39 @@ def validate_onnx_inference(onnx_path: Path, tokenizer):
 # MAIN
 # ─────────────────────────────────────────────────────────────────────────────
 
-def main():
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description="Train PhoBERT-Joint NLU cho Module 4.")
+    parser.add_argument(
+        "--force-retrain",
+        action="store_true",
+        help="Huấn luyện lại từ đầu và export lại ONNX ngay cả khi đã có checkpoint cũ.",
+    )
+    parser.add_argument(
+        "--epochs",
+        type=int,
+        default=8,
+        help="Số epoch fine-tune PhoBERT-Joint (mặc định: 8).",
+    )
+    parser.add_argument(
+        "--batch-size",
+        type=int,
+        default=32,
+        help="Batch size huấn luyện (mặc định: 32).",
+    )
+    parser.add_argument(
+        "--lr",
+        type=float,
+        default=3e-5,
+        help="Learning rate AdamW (mặc định: 3e-5).",
+    )
+    parser.add_argument(
+        "--n-per-intent",
+        type=int,
+        default=500,
+        help="Số mẫu synthetic sinh ra cho mỗi Intent (mặc định: 500).",
+    )
+    args = parser.parse_args(argv)
+
     logger.info("=" * 65)
     logger.info("  TRAIN MODULE 4: PhoBERT-Joint NLU")
     logger.info("  Theo đặc tả: Doc/module4_specification.md")
@@ -651,18 +822,26 @@ def main():
     # STEP 1: Generate dataset
     logger.info("\n[Step 1] Tạo synthetic Vietnamese meeting dataset...")
     DATA_DIR.mkdir(parents=True, exist_ok=True)
-    dataset = generate_dataset(n_per_intent=500)  # 500 × 6 = 3,000 mẫu
+    random.seed(42)
+    dataset = generate_dataset(n_per_intent=args.n_per_intent)  # mặc định 500 × 6 = 3,000 mẫu
+    slot_counts = {
+        lbl: sum(sample["bio_labels"].count(lbl) for sample in dataset)
+        for lbl in SLOT_LABELS
+        if lbl.startswith("B-")
+    }
 
     # Save dataset
     dataset_path = DATA_DIR / "meeting_nlu_dataset.json"
     with open(dataset_path, "w", encoding="utf-8") as f:
         json.dump(dataset, f, ensure_ascii=False, indent=2)
-    logger.info(f"[Step 1] ✅ Dataset saved → {dataset_path} ({len(dataset)} samples)")
+    logger.info(
+        f"[Step 1] ✅ Dataset saved → {dataset_path} ({len(dataset)} samples | B-slots={slot_counts})"
+    )
 
     # STEP 2: Fine-tune or load checkpoint
-    if CHECKPOINT.exists() and TOKENIZER_DIR.exists():
-        logger.info(f"\n[Step 2] ✅ Đã tìm thấy checkpoint đã train hoàn tất 10 epochs → {CHECKPOINT}")
-        logger.info("  Nạp checkpoint và tokenizer để tiến hành Export ONNX...")
+    if CHECKPOINT.exists() and TOKENIZER_DIR.exists() and not args.force_retrain:
+        logger.info(f"\n[Step 2] ✅ Đã tìm thấy checkpoint đã train hoàn tất → {CHECKPOINT}")
+        logger.info("  Nạp checkpoint và tokenizer để tiến hành Export ONNX (dùng --force-retrain để train lại)...")
         import torch as _torch
         import transformers as _transformers
 
@@ -674,20 +853,21 @@ def main():
         model = PhoBERTJoint(model_name="vinai/phobert-base-v2", num_intents=len(INTENT_LABELS), num_slots=len(SLOT_LABELS))
         model.load_state_dict(torch_mod.load(CHECKPOINT, map_location="cpu"))
     else:
-        logger.info("\n[Step 2] Fine-tuning PhoBERT-Joint (CPU, 10 epochs)...")
-        logger.info("  Base model: vinai/phobert-base-v2 (downloading from HuggingFace...)")
+        logger.info(
+            f"\n[Step 2] Fine-tuning PhoBERT-Joint ({args.epochs} epochs, batch_size={args.batch_size}, lr={args.lr})..."
+        )
         model, tokenizer = train_joint_model(
             dataset=dataset,
             model_name="vinai/phobert-base-v2",
-            num_epochs=10,
-            batch_size=16,
-            lr=2e-5,
+            num_epochs=args.epochs,
+            batch_size=args.batch_size,
+            lr=args.lr,
             alpha=0.5,  # Joint loss α = 0.5 theo spec §3.4
         )
 
     # STEP 3: Export ONNX float32
     onnx_fp32 = MODEL_DIR / "phobert_joint_fp32.onnx"
-    if not onnx_fp32.exists():
+    if not onnx_fp32.exists() or args.force_retrain:
         logger.info("\n[Step 3] Export ONNX float32...")
         export_to_onnx(model, tokenizer, onnx_fp32)
     else:

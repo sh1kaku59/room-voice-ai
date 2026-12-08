@@ -65,7 +65,7 @@ BUFFER_SIZE: int = int(WINDOW_DURATION * SAMPLE_RATE)  # 24,000 samples
 WAKEWORD_THRESHOLD: float = 0.75           # θ_wake ≥ 0.75
 COOLDOWN_SECONDS: float = 2.0              # Khóa thời gian trơ chống kích hoạt đúp
 COOLDOWN_FRAMES: int = int(COOLDOWN_SECONDS / (FRAME_SIZE / SAMPLE_RATE))  # 62 frames
-WAKEWORD_HYSTERESIS_MS: int = 300          # Cửa sổ làm mịn xác suất (ms)
+WAKEWORD_HYSTERESIS_MS: int = 192          # Cửa sổ làm mịn xác suất (6 frames × 32ms = 192ms)
 AUDIO_CHUNK_MS: int = 32                   # ms mỗi khung hình
 
 # Hằng số STFT & 80-band Log-Mel Spectrogram (module2_specification.md §2.1 & §3.1)
@@ -154,7 +154,8 @@ def compute_log_mel_spectrogram(
         if len(log_mel) < target_frames:
             log_mel = np.pad(log_mel, ((0, target_frames - len(log_mel)), (0, 0)))
         elif len(log_mel) > target_frames:
-            log_mel = log_mel[:target_frames]
+            # Luôn lấy 129 frames mới nhất [3040 : 23920) của RingBuffer FIFO 1.5s
+            log_mel = log_mel[-target_frames:]
 
     return log_mel
 
@@ -418,15 +419,19 @@ class Module2WakeWordDetector:
         self.reset_prob_history()
 
     async def _on_audio_chunk(self, payload: AudioChunkPayload) -> None:
-        """Lắng nghe và xử lý AudioChunkPayload từ Module 1 trên EventChannel.AUDIO_CHUNK."""
-        if not self._gate_enabled:
-            return
-
-        if not payload.is_speech or not payload.audio_bytes:
-            self.prob_history.append(0.0)
+        """Lắng nghe AudioChunkPayload từ Module 1; luôn nạp audio liên tục trước/sau VAD."""
+        if not self._gate_enabled or not payload.audio_bytes:
             return
 
         chunk_np = np.frombuffer(payload.audio_bytes, dtype=np.int16).astype(np.float32) / 32768.0
+        if not payload.is_speech:
+            # Giữ dòng chảy audio liên tục trong bộ đệm 1.5s để bảo toàn âm đầu từ khóa trước ngưỡng VAD
+            self.audio_buffer.extend(np.asarray(chunk_np, dtype=np.float64).tolist())
+            if self.cooldown_counter > 0:
+                self.cooldown_counter -= 1
+            self.prob_history.append(0.0)
+            return
+
         triggered, score = self.process_speech_frame(chunk_np)
 
         if triggered:

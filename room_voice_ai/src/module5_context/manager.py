@@ -27,6 +27,7 @@ Kiến trúc MemGPT phân tầng (Multi-Tiered Virtual Memory):
 from __future__ import annotations
 
 import collections
+import json
 import logging
 import math
 import re
@@ -34,6 +35,7 @@ import sqlite3
 import time
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -184,6 +186,7 @@ class Module5MeetingContextManager:
 
         # 3. Metadata State
         self.current_topic: str = "General Technical Discussion"
+        self.active_speaker_id: str = "Speaker_1"
         self._last_turn_embedding: np.ndarray | None = None
 
         # 4. Archival Persistence (SQLite)
@@ -246,20 +249,19 @@ class Module5MeetingContextManager:
         current_embedding = self.vectorizer.encode(raw_text)
 
         # 2. Phát hiện dịch chuyển chủ đề (Topic Boundary Shift: Cosine Sim < 0.42)
-        if self._last_turn_embedding is not None:
-            topic_sim = self.vectorizer.cosine_similarity(
-                current_embedding, self._last_turn_embedding
-            )
-            has_explicit_topic = ("Topic" in slots) or ("Project" in slots)
-            if (topic_sim < settings.CONTEXT_TOPIC_SHIFT_THRESHOLD or has_explicit_topic) and (
-                len(raw_text.split()) >= 3 or has_explicit_topic
-            ):
-                self._update_topic_from_text(raw_text, intent, slots)
-                logger.info(
-                    f"🔄 [Module 5] Topic Shift Event (sim={topic_sim:.3f} < {settings.CONTEXT_TOPIC_SHIFT_THRESHOLD}) -> New Topic: '{self.current_topic}'"
+        if self._should_update_topic(raw_text, intent, slots):
+            if self._last_turn_embedding is not None:
+                topic_sim = self.vectorizer.cosine_similarity(
+                    current_embedding, self._last_turn_embedding
                 )
-        else:
-            self._update_topic_from_text(raw_text, intent, slots)
+                has_explicit_topic = any(k in slots for k in ("Topic", "TOPIC", "Project"))
+                if topic_sim < settings.CONTEXT_TOPIC_SHIFT_THRESHOLD or has_explicit_topic:
+                    self._update_topic_from_text(raw_text, intent, slots)
+                    logger.info(
+                        f"🔄 [Module 5] Topic Shift Event (sim={topic_sim:.3f} < {settings.CONTEXT_TOPIC_SHIFT_THRESHOLD}) -> New Topic: '{self.current_topic}'"
+                    )
+            else:
+                self._update_topic_from_text(raw_text, intent, slots)
         self._last_turn_embedding = current_embedding
 
         # 3. Cập nhật Speaker Profile
@@ -319,10 +321,22 @@ class Module5MeetingContextManager:
             "topic": self.current_topic,
         }
 
+    def _should_update_topic(self, raw_text: str, intent: str, slots: dict[str, Any]) -> bool:
+        """Tránh cập nhật chủ đề bằng các câu đệm/nhiễu ngắn (vd: 'Bạn hãy.', 'Hừ hứ hứ.')."""
+        if any(k in slots for k in ("Topic", "TOPIC", "Project", "TASK", "Task_Description")):
+            return True
+        words = re.findall(r"\w+", raw_text.lower())
+        if intent != "Chitchat_Clarification" and len(words) >= 3:
+            return True
+        filler_words = LightweightCPUVectorizer.STOPWORDS | {"bạn", "hãy", "tôi", "ơi", "nhá", "hừ", "hứ", "bai", "làng"}
+        distinct_content = {w for w in words if w not in filler_words}
+        return len(distinct_content) >= 4
+
     def _update_topic_from_text(self, text: str, intent: str, slots: dict[str, Any]) -> None:
         """Cập nhật tiêu đề chủ đề thảo luận dựa trên thực thể hoặc ý định."""
-        if "Topic" in slots:
-            self.current_topic = f"Thảo luận về {slots['Topic']}"
+        topic_val = slots.get("Topic") or slots.get("TOPIC")
+        if topic_val:
+            self.current_topic = f"Thảo luận về {topic_val}"
         elif "Project" in slots:
             self.current_topic = f"Dự án {slots['Project']}"
         elif "TASK" in slots or "Task_Description" in slots:
@@ -379,14 +393,14 @@ class Module5MeetingContextManager:
         current_user_query: str,
     ) -> str:
         """Lắp ráp 4 khối Prompt chuẩn MemGPT bảo toàn SYSTEM DIRECTIVE và CURRENT USER QUERY."""
-        rolling_str = "\n".join(rolling_items) if rolling_items else "No mid-term summary recorded yet."
-        archival_str = "\n".join(archival_items) if archival_items else "No decisions logged yet."
+        rolling_str = "\n".join(rolling_items) if rolling_items else "Chưa có tóm tắt trung hạn."
+        archival_str = "\n".join(archival_items) if archival_items else "Chưa có quyết định hoặc đầu việc nào được ghi nhận."
         history_str = "\n".join(history_items) if history_items else "Chưa có lịch sử đối thoại trước đó."
 
         return (
             f"=== SYSTEM DIRECTIVE: MEETING CONTEXT ===\n"
-            f"Current Topic: {self.current_topic}\n"
-            f"Active Speakers: {speakers_list}\n\n"
+            f"Chủ đề hiện tại: {self.current_topic}\n"
+            f"Thành viên đang tham gia: {speakers_list}\n\n"
             f"=== MID-TERM ROLLING SUMMARY ===\n"
             f"{rolling_str}\n\n"
             f"=== KEY DECISIONS & ACTION ITEMS (ARCHIVAL MEMORY) ===\n"
@@ -526,14 +540,141 @@ class Module5MeetingContextManager:
     # ------------------------------------------------------------------
     # Lifecycle & SQLite Multi-Session Persistence
     # ------------------------------------------------------------------
-    def load(self) -> None:
-        """Kết nối Archival Memory (SQLite) để lưu trữ phiên họp nhiều giờ."""
+    def load(self, restore_from_db: bool = True) -> int:
+        """
+        Kết nối Archival Memory (SQLite) để lưu trữ phiên họp nhiều giờ và tùy chọn
+        khôi phục lịch sử `session_id` từ SQLite vào RAM (Working Context, Archival Decisions,
+        Speaker Profiles, Rolling Summaries, Current Topic) cho chế độ CLI sau khi khởi động lại.
+        """
+        restored_count = 0
         try:
+            Path(settings.CONTEXT_ARCHIVAL_PATH).parent.mkdir(parents=True, exist_ok=True)
             self._db = sqlite3.connect(settings.CONTEXT_ARCHIVAL_PATH, check_same_thread=False)
             self._init_db()
             logger.info(f"[Module 5] Archival DB opened: {settings.CONTEXT_ARCHIVAL_PATH}")
+            if restore_from_db and self.session_id:
+                restored_count = self.restore_session_from_db()
         except Exception as e:
             logger.warning(f"[Module 5] Failed to connect Archival SQLite: {e}")
+        return restored_count
+
+    def restore_session_from_db(self, session_id: str | None = None) -> int:
+        """Khôi phục lịch sử lượt thoại và quyết định của một phiên từ SQLite vào bộ nhớ RAM."""
+        if self._db is None:
+            return 0
+        target_session = session_id or self.session_id
+        if not target_session:
+            return 0
+
+        try:
+            cursor = self._db.execute(
+                "SELECT role, speaker_id, content, intent, slots_json, ts, ts_iso "
+                "FROM history WHERE session=? ORDER BY ts ASC, id ASC",
+                (target_session,),
+            )
+            rows = cursor.fetchall()
+        except Exception as e:
+            logger.warning(f"[Module 5] DB restore error for session '{target_session}': {e}")
+            return 0
+
+        if not rows:
+            return 0
+
+        self.working_context.clear()
+        self.rolling_summaries.clear()
+        self.archival_decisions.clear()
+        self.speaker_profiles.clear()
+        self._summarized_turn_keys.clear()
+        self._last_turn_embedding = None
+        self.current_topic = "General Technical Discussion"
+
+        eviction_cutoff = max(0, len(rows) - self.max_working_turns)
+
+        for idx, (role, speaker_id, content, intent, slots_json, ts, ts_iso) in enumerate(rows):
+            if not content:
+                continue
+            parsed_slots: dict[str, Any] = {}
+            if isinstance(slots_json, str) and slots_json.strip():
+                try:
+                    loaded_slots = json.loads(slots_json)
+                    if isinstance(loaded_slots, dict):
+                        parsed_slots = loaded_slots
+                except Exception:
+                    parsed_slots = {}
+
+            role_val = role or "user"
+            spk_val = speaker_id or "Unknown"
+            intent_val = intent or "Chitchat_Clarification"
+            turn_ts = self._resolve_timestamp_epoch(ts_iso, ts)
+            timestamp_iso = ts_iso if isinstance(ts_iso, str) and ts_iso.strip() else datetime.fromtimestamp(turn_ts, UTC).isoformat()
+            emb = self.vectorizer.encode(content)
+
+            turn = ConversationTurn(
+                role=role_val,
+                content=content,
+                speaker_id=spk_val,
+                intent=intent_val,
+                slots=parsed_slots,
+                timestamp_iso=timestamp_iso,
+                timestamp=turn_ts,
+                embedding=emb,
+            )
+            self.working_context.append(turn)
+
+            if role_val != "assistant":
+                if self._should_update_topic(content, intent_val, parsed_slots):
+                    if self._last_turn_embedding is not None:
+                        topic_sim = self.vectorizer.cosine_similarity(emb, self._last_turn_embedding)
+                        has_explicit_topic = any(k in parsed_slots for k in ("Topic", "TOPIC", "Project"))
+                        if topic_sim < settings.CONTEXT_TOPIC_SHIFT_THRESHOLD or has_explicit_topic:
+                            self._update_topic_from_text(content, intent_val, parsed_slots)
+                    else:
+                        self._update_topic_from_text(content, intent_val, parsed_slots)
+                self._last_turn_embedding = emb
+
+                if spk_val not in self.speaker_profiles:
+                    self.speaker_profiles[spk_val] = {
+                        "turn_count": 0,
+                        "last_active": timestamp_iso,
+                        "intents_triggered": [],
+                    }
+                self.speaker_profiles[spk_val]["turn_count"] += 1
+                self.speaker_profiles[spk_val]["last_active"] = timestamp_iso
+                if intent_val not in self.speaker_profiles[spk_val]["intents_triggered"]:
+                    self.speaker_profiles[spk_val]["intents_triggered"].append(intent_val)
+
+                if intent_val in ["Assign_Action_Item", "Schedule_Followup", "Query_Project_Knowledge"] or bool(parsed_slots):
+                    self.archival_decisions.append(
+                        {
+                            "speaker": spk_val,
+                            "text": content,
+                            "intent": intent_val,
+                            "slots": parsed_slots,
+                            "timestamp": timestamp_iso,
+                            "timestamp_ts": turn_ts,
+                            "embedding": emb,
+                        }
+                    )
+
+                if idx < eviction_cutoff:
+                    turn_key = f"{timestamp_iso}|{spk_val}|{content}"
+                    self._summarized_turn_keys.append(turn_key)
+                    slot_desc = (
+                        ", ".join(f"{k}={v}" for k, v in parsed_slots.items())
+                        if parsed_slots
+                        else "Không có chi tiết cụ thể"
+                    )
+                    self.rolling_summaries.append(
+                        f"Diễn biến lúc {timestamp_iso} | {spk_val} ({role_val}): "
+                        f"thực hiện [{intent_val}] nội dung '{content}' (Chi tiết: {slot_desc})"
+                    )
+
+        logger.info(
+            f"[Module 5] Khôi phục thành công {len(rows)} lượt thoại từ SQLite cho session '{target_session}' "
+            f"(Working={len(self.working_context)}, Archival={len(self.archival_decisions)}, "
+            f"Rolling={len(self.rolling_summaries)}, Topic='{self.current_topic}')."
+        )
+        return len(rows)
 
     def _init_db(self) -> None:
         if self._db is None:
@@ -558,8 +699,6 @@ class Module5MeetingContextManager:
         if self._db is None:
             return
         try:
-            import json
-
             slots_str = json.dumps(turn.slots, ensure_ascii=False)
             self._db.execute(
                 "INSERT INTO history (session, role, speaker_id, content, intent, slots_json, ts, ts_iso) "
@@ -613,7 +752,14 @@ class Module5MeetingContextManager:
         if not payload.route_to_context_manager:
             return
 
-        self.update_context_state(payload, speaker_id="Speaker_1")
+        self.update_context_state(payload, speaker_id=self.active_speaker_id or "Speaker_1")
+        if not payload.route_to_ai_brain:
+            logger.info(
+                f"[Module 5] Bỏ qua phát CONTEXT_READY tới Module 6 "
+                f"(route_to_ai_brain=False, intent='{payload.intent}')."
+            )
+            return
+
         compiled = self.compile_context_for_ai_brain(payload.raw_text)
 
         ctx = ContextPayload(

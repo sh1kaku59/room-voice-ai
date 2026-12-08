@@ -9,6 +9,7 @@ Tối ưu hóa chạy thuần CPU AVX2 - 0 MB GPU VRAM - RAM < 120 MB.
 from __future__ import annotations
 
 import asyncio
+import calendar
 import logging
 import os
 import re
@@ -186,9 +187,10 @@ class Module4MeetingNLU:
         "B-TASK", "I-TASK", "B-TOPIC", "I-TOPIC", "B-TOOL", "I-TOOL",
     ]
 
-    # Hệ số hiệu chuẩn nhiệt độ Softmax và độ lệch lớp nền 'O' sau lượng tử hóa INT8
-    INTENT_TEMPERATURE: float = 0.45
-    SLOT_O_PRIOR_BIAS: float = 2.0
+    # Hệ số hiệu chuẩn nhiệt độ Softmax (1.0 cho mô hình PhoBERT-Joint đã hội tụ đủ 8 epoch)
+    # và độ lệch lớp nền 'O' (0.0 vì EntityBIOAcc đã đạt >95% trực tiếp trên ONNX INT8)
+    INTENT_TEMPERATURE: float = 1.0
+    SLOT_O_PRIOR_BIAS: float = 0.0
 
     # Bộ nhớ đệm (Cache) cấp lớp giúp tái sử dụng Session ONNX và BPE Tokenizer
     _SESSION_CACHE: dict[str, Any] = {}
@@ -422,18 +424,76 @@ class Module4MeetingNLU:
         prior = np.zeros(len(self.intent_labels), dtype=np.float64)
         raw_lower = raw_transcript.lower()
 
-        if any(k in raw_lower for k in ["giao cho", "giao việc", "phụ trách", "kiểm tra lỗi", "action item", "task cho"]) or (
-            "nhờ" in raw_lower and any(v in raw_lower for v in ["kiểm tra", "review", "sửa", "viết", "deploy", "làm"])
-        ):
-            prior[2] += 1.25
+        is_explicit_assign = (
+            any(
+                k in raw_lower
+                for k in [
+                    "giao cho",
+                    "giao việc",
+                    "giao dự án",
+                    "giao nhiệm vụ",
+                    "giao task",
+                    "phụ trách",
+                    "kiểm tra lỗi",
+                    "action item",
+                    "task cho",
+                    "tạo ticket",
+                ]
+            )
+            or re.search(r"\bgiao\b.{0,120}\bcho\b", raw_lower) is not None
+            or ("nhờ" in raw_lower and any(v in raw_lower for v in ["kiểm tra", "review", "sửa", "viết", "deploy", "làm"]))
+        )
+        if is_explicit_assign:
+            prior[2] += 2.75
         if any(k in raw_lower for k in ["tóm tắt", "tóm_tắt", "tổng hợp", "kết luận", "recap", "điểm chính"]):
-            prior[0] += 1.25
-        if any(k in raw_lower for k in ["tra cứu", "tra_cứu", "tài liệu", "tìm kiếm", "hồ sơ", "kiến thức", "tìm tài liệu"]):
-            prior[1] += 1.25
+            prior[0] += 1.50
+        has_explicit_query_cue = "?" in raw_transcript or any(
+            k in raw_lower
+            for k in [
+                "tra cứu",
+                "tra_cứu",
+                "tìm tài liệu",
+                "tìm kiếm",
+                "cho tôi biết",
+                "bao gồm những",
+                "gồm những",
+                "là những",
+                "ở đâu",
+            ]
+        )
+        if (not is_explicit_assign or has_explicit_query_cue) and any(
+            k in raw_lower
+            for k in [
+                "tra cứu",
+                "tra_cứu",
+                "tài liệu",
+                "tìm kiếm",
+                "hồ sơ",
+                "kiến thức",
+                "tìm tài liệu",
+                "kho dữ liệu",
+                "kho tri thức",
+                "tri thức",
+                "rag",
+                "kiến trúc",
+                "hệ thống",
+                "mô hình",
+                "module",
+                "model",
+                "vram",
+                "phần cứng",
+                "quy trình",
+                "đang áp dụng",
+                "đang sử dụng",
+                "bao gồm những",
+                "gồm những",
+            ]
+        ):
+            prior[1] += 2.75
         if any(k in raw_lower for k in ["lên lịch", "đặt lịch", "lịch họp", "lịch_họp", "hẹn gặp", "họp tiếp", "book phòng"]):
-            prior[3] += 1.25
+            prior[3] += 1.50
         if any(k in raw_lower for k in ["giải thích", "giải_thích", "khái niệm", "là gì", "thế nào là", "hoạt động thế nào"]):
-            prior[4] += 1.25
+            prior[4] += 1.50
         if np.max(prior) == 0.0 and any(
             k in raw_lower for k in ["xin chào", "thời tiết", "cảm ơn", "đồng ý không", "câu hỏi không", "oke vậy"]
         ):
@@ -521,7 +581,7 @@ class Module4MeetingNLU:
         raw_time_clean = raw_time.lower().replace("_", " ")
 
         if "chiều nay" in raw_time_clean or "chiều" in raw_time_clean:
-            match = re.search(r"(\d+)\s*h", raw_time_clean)
+            match = re.search(r"(\d+)\s*(?:h|giờ)\b", raw_time_clean)
             hour = int(match.group(1)) if match else 12
             if hour < 12:
                 hour += 12  # Quy đổi giờ chiều sang định dạng 24h
@@ -548,6 +608,46 @@ class Module4MeetingNLU:
             target_time = now + timedelta(hours=hours)
             return target_time.isoformat()
 
+        month_match = re.search(
+            r"(?:(đầu|giữa|cuối)\s+)?tháng\s+"
+            r"(1[0-2]|0?[1-9]|mười\s+một|mười\s+hai|mười|một|hai|ba|tư|bốn|năm|sáu|bảy|tám|chín)\b"
+            r"(?:\s+năm\s+(nay|sau|\d{4})\b)?",
+            raw_time_clean,
+        )
+        if month_match:
+            period_word = month_match.group(1) or ""
+            month_token = re.sub(r"\s+", " ", month_match.group(2).strip())
+            year_token = month_match.group(3) or ""
+            vi_month_map = {
+                "một": 1,
+                "hai": 2,
+                "ba": 3,
+                "tư": 4,
+                "bốn": 4,
+                "năm": 5,
+                "sáu": 6,
+                "bảy": 7,
+                "tám": 8,
+                "chín": 9,
+                "mười": 10,
+                "mười một": 11,
+                "mười hai": 12,
+            }
+            month = int(month_token) if month_token.isdigit() else vi_month_map.get(month_token, now.month)
+            if year_token.isdigit():
+                year = int(year_token)
+            elif year_token == "sau":
+                year = now.year + 1
+            else:
+                year = now.year
+            if period_word == "giữa":
+                day = 15
+            elif period_word == "cuối":
+                day = calendar.monthrange(year, month)[1]
+            else:
+                day = 1
+            return datetime(year, month, day, 9, 0, 0).isoformat()
+
         return now.isoformat()
 
     def _refine_and_canonicalize_slots(
@@ -565,18 +665,38 @@ class Module4MeetingNLU:
         raw_lower = raw_transcript.lower()
 
         # Kế thừa các thực thể hợp lệ do tầng Neural BIO phát hiện
-        stopwords_per = {"kiểm", "tóm", "lên", "báo", "anh", "chị", "bạn", "em", "giao", "nhờ", "cho", "tôi", "mình", "ai"}
+        stopwords_per = {
+            "kiểm", "tóm", "lên", "báo", "anh", "chị", "bạn", "em", "giao", "nhờ", "cho",
+            "tôi", "mình", "ai", "hãy", "giúp", "biết", "nói", "xem", "nhé", "nha", "ạ",
+            "ơi", "nào", "gì", "đây", "đó", "sao", "vui", "lòng", "xin", "cảm", "chào",
+            "có", "không", "chưa", "đã", "sẽ", "đang", "phải", "cần", "muốn", "được", "bị",
+            "thì", "mà", "nếu", "vì", "nên", "tuy", "nhưng", "với", "về", "của", "và",
+            "hay", "hoặc", "rất", "quá", "lắm", "rồi", "thôi", "vâng", "dạ",
+            "nhá", "nhỉ", "chứ", "đấy", "nữa", "vậy", "thế", "nhớ", "nhất",
+            "xuống", "ra", "vào", "kia", "ấy", "người", "mọi", "cả", "tất",
+            "dự", "án", "việc", "nhiệm", "vụ", "bài", "task", "hệ", "thống",
+            "chức", "module", "mô", "phần", "dịch", "thức", "tài", "liệu", "dữ",
+            "kế", "hoạch", "tiến", "độ", "lỗi", "bug", "api", "grpc", "jira",
+            "deadline", "hạn", "sử", "dụng", "kết", "nối", "kiến", "trúc",
+            "làm", "xử", "lý", "phụ", "trách", "tạo", "ticket", "này", "lại",
+            "thêm", "xong", "ngay", "nhanh", "họp", "buổi", "cuộc", "phòng",
+            "dự_án", "nhiệm_vụ", "công_việc", "speaker",
+        }
         if "PER" in neural_slots:
             per_cand = neural_slots["PER"].strip().split()[0].lower()
             if per_cand and per_cand not in stopwords_per:
                 extracted_slots["PER"] = per_cand
 
         stopwords_topic = {"hệ", "dự", "tài", "kiến", "khái", "về", "trong", "của", "và", "các", "những", "refactor"}
+        known_tools = {
+            "jira", "slack", "github", "gitlab", "confluence",
+            "notion", "trello", "zoom", "teams", "google meet",
+        }
         for slot_key in ("TASK", "TIME", "TOPIC", "TOOL"):
             if slot_key in neural_slots and neural_slots[slot_key].strip():
                 val = neural_slots[slot_key].strip()
                 if slot_key == "TIME" and not re.search(
-                    r"(\d+\s*h|mai|chiều|sáng|tối|trưa|phút|tiếng|tuần|ngày)", val, re.IGNORECASE
+                    r"(\d+\s*(?:h(?:\d{2})?|giờ)\b|mai|chiều|sáng|tối|trưa|phút|tiếng|tuần|ngày|tháng)", val, re.IGNORECASE
                 ):
                     continue
                 if slot_key == "TASK" and predicted_intent != "Assign_Action_Item":
@@ -586,18 +706,52 @@ class Module4MeetingNLU:
                     or val.lower() in stopwords_topic
                 ):
                     continue
+                if slot_key == "TOOL" and val.lower() not in known_tools:
+                    continue
                 extracted_slots[slot_key] = val
 
         # 1. Hậu kiểm & tinh chỉnh thực thể Person (PER)
-        per_match = re.search(
-            r"(?:giao\s+(?:cho\s+)?(?:anh|chị|bạn|em)?\s*|nhờ\s+(?:anh|chị|bạn|em)?\s*|task\s+cho\s+(?:anh|chị|bạn|em)?\s*|(?:cho\s+)?(?:anh|chị|bạn|em)\s+)([a-zA-Zà-ỹÀ-Ỹ]+)",
+        # Ưu tiên 1: Nhận diện mã định danh người nói (Speaker 1/2/3 hoặc Speaker_2)
+        speaker_match = re.search(
+            r"\b(?:cho|nhờ|giao)\s+(?:(?:anh|chị|bạn|em)\s+)?speaker[_\s-]*(\d+)\b",
             raw_transcript,
             re.IGNORECASE,
         )
-        if per_match:
-            person = per_match.group(1).strip()
-            if person.lower() not in stopwords_per:
-                extracted_slots["PER"] = person.lower()
+        if not speaker_match and predicted_intent in ("Assign_Action_Item", "Schedule_Followup"):
+            speaker_match = re.search(r"\bspeaker[_\s-]*(\d+)\b", raw_transcript, re.IGNORECASE)
+
+        if speaker_match:
+            extracted_slots["PER"] = f"Speaker_{speaker_match.group(1)}"
+        else:
+            # Ưu tiên 2: Mẫu giao việc tường minh (quét mọi khớp bằng finditer, bỏ qua danh từ sự vật / stopwords)
+            per_patterns = (
+                r"(?:giao\s+cho\s+(?:(?:anh|chị|bạn|em)\s+)?|giao\s+(?:anh|chị|bạn|em)\s+|nhờ\s+(?:(?:anh|chị|bạn|em)\s+)?|task\s+cho\s+(?:(?:anh|chị|bạn|em)\s+)?|cho\s+(?:anh|chị|bạn|em)\s+)([a-zA-Zà-ỹÀ-Ỹ]+)",
+                r"\bgiao\s+([a-zA-Zà-ỹÀ-Ỹ]+)\s+(?:xử\s+lý|kiểm\s+tra|làm|viết|sửa|deploy|review|tối\s+ưu|hoàn\s+thành|hoàn\s+thiện|phụ\s+trách|fix|test|build|triển\s+khai)\b",
+            )
+            found_person: str | None = None
+            for pattern in per_patterns:
+                for match in re.finditer(pattern, raw_transcript, re.IGNORECASE):
+                    cand = match.group(1).strip().lower()
+                    if cand and cand not in stopwords_per:
+                        found_person = cand
+                        break
+                if found_person:
+                    break
+
+            # Ưu tiên 3: Quét danh xưng kèm tên riêng cho câu giao việc / đặt lịch (tránh dừng sớm ở 'Bạn hãy')
+            if not found_person and predicted_intent in ("Assign_Action_Item", "Schedule_Followup"):
+                for match in re.finditer(
+                    r"\b(?:cho\s+)?(?:anh|chị|bạn|em)\s+([a-zA-Zà-ỹÀ-Ỹ]+)\b",
+                    raw_transcript,
+                    re.IGNORECASE,
+                ):
+                    cand = match.group(1).strip().lower()
+                    if cand and cand not in stopwords_per:
+                        found_person = cand
+                        break
+
+            if found_person:
+                extracted_slots["PER"] = found_person
 
         # 2. Hậu kiểm & tinh chỉnh thực thể Task (TASK)
         task_match = re.search(
@@ -616,14 +770,36 @@ class Module4MeetingNLU:
                     task_match.group(0),
                     flags=re.IGNORECASE,
                 ).strip()
-        elif "kiểm tra lỗi api" in raw_lower or (
-            predicted_intent == "Assign_Action_Item" and "kiểm_tra" in segmented_words and "TASK" not in extracted_slots
-        ):
+        elif predicted_intent == "Assign_Action_Item":
+            assign_obj_match = re.search(
+                r"\bgiao\s+((?:dự án|nhiệm vụ|công việc|việc|task)\b[^,.\n]*?)(?=\s+(?:cho\s+(?:anh|chị|bạn|em|speaker\b)|trước|vào|hạn|ngày|lúc|ngay hôm nay|nhé)|[,.\n]|$)",
+                raw_transcript,
+                re.IGNORECASE,
+            )
+            if assign_obj_match and assign_obj_match.group(1).strip():
+                extracted_slots["TASK"] = assign_obj_match.group(1).strip()
+            elif "kiểm tra lỗi api" in raw_lower or ("kiểm_tra" in segmented_words and "TASK" not in extracted_slots):
+                extracted_slots["TASK"] = "kiểm tra lỗi API"
+        elif "kiểm tra lỗi api" in raw_lower:
             extracted_slots["TASK"] = "kiểm tra lỗi API"
 
         # 3. Hậu kiểm & tinh chỉnh thực thể Time (TIME) + Chuẩn hóa ISO-8601
         time_match = re.search(
-            r"(?:trước\s+)?(\d+\s*h(?:\s*chiều(?:\s*nay)?)?|\d+\s*phút nữa|\d+\s*tiếng nữa|thứ\s+[a-zA-Zà-ỹÀ-Ỹ]+\s+tuần\s+sau|cuối\s+tuần\s+này|tuần\s+sau|ngày\s+mai|chiều\s+mai|sáng\s+mai|chiều\s+nay|tối\s+nay|trưa\s+nay)",
+            r"(?:trước\s+)?("
+            r"\b\d{1,2}\s*(?:h(?:\d{2})?|giờ)\b(?:\s*(?:sáng|trưa|chiều|tối)(?:\s*nay)?)?|"
+            r"\d+\s*phút nữa|"
+            r"\d+\s*tiếng nữa|"
+            r"thứ\s+[a-zA-Zà-ỹÀ-Ỹ]+\s+tuần\s+sau|"
+            r"cuối\s+tuần\s+này|"
+            r"tuần\s+sau|"
+            r"ngày\s+mai|"
+            r"chiều\s+mai|"
+            r"sáng\s+mai|"
+            r"chiều\s+nay|"
+            r"tối\s+nay|"
+            r"trưa\s+nay|"
+            r"(?:(?:đầu|giữa|cuối)\s+)?tháng\s+(?:1[0-2]|0?[1-9]|mười\s+(?:một|hai)|mười|một|hai|ba|tư|bốn|năm|sáu|bảy|tám|chín)\b(?:\s+năm\s+(?:nay|sau|\d{4})\b)?"
+            r")",
             raw_transcript,
             re.IGNORECASE,
         )
@@ -633,7 +809,7 @@ class Module4MeetingNLU:
         # 4. Hậu kiểm & tinh chỉnh thực thể Topic (TOPIC) và Tool (TOOL)
         if predicted_intent in ("Query_Project_Knowledge", "Explain_Technical_Concept"):
             topic_match = re.search(
-                r"(?:khái niệm\s+|tài liệu\s+(?:kỹ thuật\s+)?(?:về\s+)?|tra cứu\s+(?:thông tin\s+)?(?:về\s+)?|giải thích\s+(?:về\s+)?)([^,.\n]+?)(?=(?:\s+(?:trong hệ thống|là gì|hoạt động thế nào|ở đâu|đơn giản))|$)",
+                r"(?:khái niệm\s+|tài liệu\s+(?:kỹ thuật\s+)?(?:về\s+)?|tra cứu\s+(?:thông tin\s+)?(?:về\s+)?|giải thích\s+(?:về\s+)?)([^,.\n]+?)(?=(?:\s+(?:trong hệ thống|trên\s+(?:Jira|Slack|GitHub|GitLab|Confluence|Notion|Trello|Zoom|Teams|Google Meet)|trong\s+(?:Jira|Slack|GitHub|GitLab|Confluence|Notion|Trello|Zoom|Teams|Google Meet)|là gì|hoạt động thế nào|ở đâu|đơn giản))|$)",
                 raw_transcript,
                 re.IGNORECASE,
             )
@@ -727,8 +903,8 @@ class Module4MeetingNLU:
             neural_slots=neural_slots,
         )
 
-        # Đóng gói và rẽ nhánh điều hướng Payload đúng theo Blueprint
-        route_to_brain = predicted_intent != "Chitchat_Clarification"
+        # Đóng gói và rẽ nhánh điều hướng Payload: chặn nhiễu/từ đệm vô nghĩa nhưng giữ phản hồi ngắn cho xã giao có nghĩa
+        route_to_brain = self._should_route_to_ai_brain(raw_transcript, predicted_intent)
         payload = {
             "raw_text": raw_transcript,
             "intent": predicted_intent,
@@ -738,6 +914,35 @@ class Module4MeetingNLU:
             "route_to_ai_brain": route_to_brain,
         }
         return payload
+
+    @staticmethod
+    def _should_route_to_ai_brain(raw_transcript: str, predicted_intent: str) -> bool:
+        """Quyết định có chuyển sang Module 6 AI Brain hay không (chặn câu nhiễu ngắn vô nghĩa)."""
+        clean = raw_transcript.strip()
+        if not clean or predicted_intent == "unknown":
+            return False
+        if predicted_intent != "Chitchat_Clarification":
+            return True
+
+        low = clean.lower()
+        meaningful_hints = (
+            "chào", "hello", "cảm ơn", "tạm biệt", "hiểu không", "tiếp theo",
+            "làm gì", "câu hỏi", "kết thúc", "đồng ý", "vấn đề", "kiến trúc",
+            "mô hình", "hệ thống", "tài liệu", "rag", "vram", "jira", "grpc",
+            "microservices", "là gì", "như thế nào", "bao nhiêu",
+        )
+        if "?" in clean or any(h in low for h in meaningful_hints):
+            return True
+
+        filler_tokens = {
+            "đã", "ch", "ừ", "ờ", "à", "ơ", "ồ", "ừm", "ờm", "ừa", "hả", "hử",
+            "ha", "hì", "hừ", "hứ", "ạ", "dạ", "vâng", "bạn", "hãy", "này",
+            "ơi", "nhé", "nha", "nhá", "ok", "oke", "thì", "mà", "là", "và",
+            "của", "cho", "với", "ở", "tôi", "mình", "em", "anh", "chị",
+        }
+        words = re.findall(r"\w+", low)
+        content_words = [w for w in words if w not in filler_tokens and len(w) >= 2]
+        return len(content_words) >= 2
 
     # ------------------------------------------------------------------
     # EventBus handler

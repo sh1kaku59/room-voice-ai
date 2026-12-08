@@ -324,6 +324,36 @@ class TestHPFAndAGC:
         corr_after  = float(np.dot(out, ref))
         assert abs(corr_after) < abs(corr_before) + 1.0   # AEC giảm echo
 
+    def test_webrtc_apm_runs_losslessly_on_512_sample_frames_only_when_ref_present(self, processor):
+        """Xác nhận dead-code `% 160 == 0` đã gỡ: WebRTC APM chạy không rơi mẫu cho khung 512 mẫu khi có ref và bỏ qua khi ref=None."""
+        from types import SimpleNamespace
+
+        processed_10ms_calls = 0
+
+        class _StubAPM:
+            def Process10ms(self, chunk_bytes: bytes):
+                nonlocal processed_10ms_calls
+                processed_10ms_calls += 1
+                assert len(chunk_bytes) == 320
+                return SimpleNamespace(audio=chunk_bytes)
+
+        processor._webrtc_apm = _StubAPM()
+        mic = np.random.normal(0.0, 0.05, FRAME_SIZE).astype(np.float32)
+
+        # Chế độ mặc định Half-Duplex (ref=None) không kích hoạt WebRTC APM
+        _ = processor.aec_hpf_agc(mic, ref=None)
+        assert processed_10ms_calls == 0
+
+        # Chế độ Full-Duplex (ref != None) chạy mượt trên khung chuẩn 512 mẫu (32ms) mà không rơi mẫu
+        ref = np.random.normal(0.0, 0.02, FRAME_SIZE).astype(np.float32)
+        for _ in range(5):
+            out = processor.aec_hpf_agc(mic, ref=ref)
+            assert len(out) == FRAME_SIZE
+            assert len(processor._apm_pcm_buffer) + len(processor._apm_out_buffer) == 320
+
+        # 5 khung × 512 mẫu = 2560 mẫu = đúng 16 khung 10ms (16 × 160 mẫu)
+        assert processed_10ms_calls == 16
+
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Class 3: Kiểm thử Máy trạng thái Hangover (Tầng 3b)

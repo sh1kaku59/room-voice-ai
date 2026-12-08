@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from typing import Any
 from unittest.mock import AsyncMock
 
 import numpy as np
@@ -219,3 +220,56 @@ class TestModule7EventBusAndWebSocket:
         assert final_outputs[0].text_response == "Họp đã kết thúc tốt đẹp."
         assert final_outputs[0].tts_done is True
         assert len(final_outputs[0].audio_bytes) > 0
+
+    @pytest.mark.asyncio
+    async def test_streaming_tts_worker_does_not_block_token_loop(self):
+        gen = OutputGenerator(session_id="test_async_tts")
+        ws_messages: list[dict[str, Any]] = []
+
+        async def mock_broadcast(message: str) -> None:
+            ws_messages.append(json.loads(message))
+
+        def slow_synth(text: str) -> bytes:
+            time.sleep(0.06)
+            return (np.ones(1200, dtype=np.int16) * 500).tobytes()
+
+        gen._broadcast = mock_broadcast  # type: ignore[method-assign]
+        gen._synthesize_text_to_bytes = slow_synth  # type: ignore[method-assign]
+
+        final_outputs: list[OutputPayload] = []
+
+        async def on_final(p: OutputPayload):
+            final_outputs.append(p)
+
+        EventBus.get_instance().subscribe(EventChannel.FINAL_OUTPUT, on_final)
+
+        t0 = time.perf_counter()
+        acc_text = ""
+        for clause in ("Chào anh Tuấn,", " hệ thống đã sẵn sàng.", " Bắt đầu họp nhé!"):
+            acc_text += clause
+            await gen._on_brain_response(
+                BrainResponsePayload(
+                    session_id="test_async_tts",
+                    text=clause,
+                    is_streaming=True,
+                    markdown=acc_text,
+                )
+            )
+        token_loop_ms = (time.perf_counter() - t0) * 1000.0
+        # 3 mệnh đề × 60ms = 180ms tổng hợp CPU, nhưng vòng nhận token phải trả về gần như tức thì
+        assert token_loop_ms < 50.0, f"Token loop bị TTS chặn: {token_loop_ms:.1f} ms"
+
+        await gen._on_brain_response(
+            BrainResponsePayload(
+                session_id="test_async_tts",
+                text=acc_text,
+                is_streaming=False,
+                markdown=acc_text,
+            )
+        )
+        assert len(final_outputs) == 1
+        assert len(final_outputs[0].audio_bytes) == 3 * 1200 * 2
+        audio_msgs = [m for m in ws_messages if m.get("type") == "audio_chunk" and m.get("data_b64")]
+        assert len(audio_msgs) >= 3
+        assert audio_msgs[0].get("tts_ttfs_ms", 0.0) > 0.0
+        await gen._on_pipeline_reset(None)

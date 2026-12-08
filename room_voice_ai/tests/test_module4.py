@@ -178,3 +178,84 @@ class TestNLUInterpreterEventBus:
         probs = nlu._softmax(logits)
         assert abs(probs.sum() - 1.0) < 1e-6
         assert all(p >= 0 for p in probs)
+
+    def test_regression_nha_stopword_and_seven_models_intent(self, nlu_engine):
+        res_nha = nlu_engine.process_transcript("Cảm ơn các em nhá.")
+        assert "PER" not in res_nha["slots"]
+
+        res_models = nlu_engine.process_transcript(
+            "Bạn hãy cho tôi biết mô hình bảy mô hình hiện tại đang áp dụng là những mô hình nào."
+        )
+        assert res_models["intent"] == "Query_Project_Knowledge"
+
+    def test_regression_no_false_per_du_speaker_and_month_deadline(self, nlu_engine):
+        # Câu giao việc thực tế sau khi Module 3 chuẩn hóa code-switching (log ngày 26/11)
+        res_assign = nlu_engine.process_transcript(
+            "Bạn hãy giao dự án sử dụng kiến trúc Microservices kết nối các dịch vụ nội bộ và giao thức gRPC "
+            "cho Speaker 2 hoàn thiện trong deadline vào đầu tháng mười hai năm nay nhé."
+        )
+        assert res_assign["intent"] == "Assign_Action_Item"
+        assert res_assign["slots"].get("PER") == "Speaker_2"
+        assert "TASK" in res_assign["slots"]
+        assert "Microservices" in res_assign["slots"]["TASK"]
+        assert "TIME" in res_assign["slots"]
+        assert "tháng mười hai" in res_assign["slots"]["TIME"].lower()
+        assert "Absolute_Deadline" in res_assign["slots"]
+        deadline_dt = datetime.fromisoformat(res_assign["slots"]["Absolute_Deadline"])
+        assert deadline_dt.month == 12
+        assert deadline_dt.day == 1
+
+        # 'Bạn hãy' ở đầu câu + 'giao dự án' không được cản bước tìm đúng 'anh Tuấn'
+        res_tuan = nlu_engine.process_transcript(
+            "Bạn hãy giao dự án triển khai API cho anh Tuấn trước 5h chiều nay"
+        )
+        assert res_tuan["intent"] == "Assign_Action_Item"
+        assert res_tuan["slots"].get("PER") == "tuấn"
+
+        # 'Giao dự án' không nhắc tên người thì tuyệt đối không gán PER='dự'
+        res_no_per = nlu_engine.process_transcript("Giao dự án này ngay hôm nay")
+        assert res_no_per["intent"] == "Assign_Action_Item"
+        assert "PER" not in res_no_per["slots"]
+
+        # Đảm bảo tên người thật 'Thành' không bị chặn nhầm bởi stopwords_per
+        res_thanh = nlu_engine.process_transcript("Giao cho anh Thành sửa bug login trước 5h chiều nay")
+        assert res_thanh["slots"].get("PER") == "thành"
+
+        # Kiểm thử chuẩn hóa ISO-8601 cho đầu/giữa/cuối tháng
+        assert nlu_engine._normalize_temporal_slot("đầu tháng mười hai năm 2026") == "2026-12-01T09:00:00"
+        assert nlu_engine._normalize_temporal_slot("giữa tháng 5 năm 2026") == "2026-05-15T09:00:00"
+        assert nlu_engine._normalize_temporal_slot("cuối tháng 2 năm 2026") == "2026-02-28T09:00:00"
+
+    def test_retrained_model_tool_and_topic_extraction(self, nlu_engine):
+        res_jira = nlu_engine.process_transcript(
+            "Tạo ticket trên Jira giao cho Minh sửa bug login trước 5h chiều nay"
+        )
+        assert res_jira["intent"] == "Assign_Action_Item"
+        assert res_jira["slots"].get("TOOL") == "Jira"
+        assert res_jira["slots"].get("PER") == "minh"
+
+        res_conf = nlu_engine.process_transcript("Tìm tài liệu về microservices trên Confluence")
+        assert res_conf["intent"] == "Query_Project_Knowledge"
+        assert res_conf["slots"].get("TOPIC") == "microservices"
+        assert res_conf["slots"].get("TOOL") == "Confluence"
+
+        res_meet = nlu_engine.process_transcript("Đặt lịch cuộc họp trên Google Meet vào sáng mai")
+        assert res_meet["intent"] == "Schedule_Followup"
+        assert res_meet["slots"].get("TOOL") == "Google Meet"
+
+        # Đảm bảo không rò rỉ từ tiếng Việt thường làm TOOL
+        res_models = nlu_engine.process_transcript(
+            "Bạn hãy cho tôi biết hệ thống RooM bảy mô hình hiện tại là những mô hình nào."
+        )
+        assert res_models["intent"] == "Query_Project_Knowledge"
+        assert "TOOL" not in res_models["slots"]
+
+    def test_training_dataset_covers_tool_bio_slots(self):
+        from scripts.training.train_module4_phobert_joint import SLOT_LABELS, generate_dataset
+
+        samples = generate_dataset(n_per_intent=60)
+        assert len(samples) == 360
+        b_tool_count = sum(sample["bio_labels"].count("B-TOOL") for sample in samples)
+        assert b_tool_count > 0
+        for sample in samples:
+            assert all(0 <= sid < len(SLOT_LABELS) for sid in sample["slot_ids"])

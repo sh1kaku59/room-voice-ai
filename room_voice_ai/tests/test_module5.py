@@ -321,3 +321,94 @@ class TestTopicShiftAndEventBus:
         await mgr._on_reset(None)
         assert len(mgr.working_context) == 0
         assert len(mgr.rolling_summaries) == 0
+
+    def test_short_chitchat_does_not_overwrite_current_topic(self):
+        mgr = Module5MeetingContextManager(max_working_turns=10)
+        mgr.update_context_state(
+            {
+                "raw_text": "Thảo luận kiến trúc hệ thống RooM Hybrid Edge",
+                "intent": "Query_Project_Knowledge",
+                "slots": {"TOPIC": "Kiến trúc RooM"},
+            },
+            speaker_id="Speaker_1",
+        )
+        assert "Kiến trúc RooM" in mgr.current_topic
+
+        mgr.update_context_state(
+            {"raw_text": "Bạn hãy.", "intent": "Chitchat_Clarification", "slots": {}},
+            speaker_id="Speaker_2",
+        )
+        mgr.update_context_state(
+            {"raw_text": "Hừ hứ hứ.", "intent": "Chitchat_Clarification", "slots": {}},
+            speaker_id="Speaker_2",
+        )
+        assert "Kiến trúc RooM" in mgr.current_topic
+
+    @pytest.mark.asyncio
+    async def test_skips_context_ready_when_route_to_ai_brain_is_false(self):
+        mgr = Module5MeetingContextManager(session_id="test_skip_brain")
+        received = []
+
+        async def on_ctx(p: ContextPayload):
+            received.append(p)
+
+        EventBus.get_instance().subscribe(EventChannel.CONTEXT_READY, on_ctx)
+
+        nlu_noise = NLUOutputPayload(
+            session_id="test_skip_brain",
+            raw_text="Đã",
+            intent="Chitchat_Clarification",
+            intent_confidence=0.99,
+            slots={},
+            route_to_context_manager=True,
+            route_to_ai_brain=False,
+        )
+        await mgr._on_nlu_output(nlu_noise)
+        await asyncio.sleep(0.02)
+
+        assert len(mgr.working_context) == 1
+        assert len(received) == 0
+
+    def test_load_restores_session_memory_from_sqlite(self, temp_db, monkeypatch):
+        """Kiểm thử Module5.load() khôi phục working_context, archival_decisions, rolling_summaries & topic từ SQLite."""
+        monkeypatch.setattr(settings, "CONTEXT_ARCHIVAL_PATH", temp_db)
+
+        mgr1 = Module5MeetingContextManager(max_working_turns=5, session_id="cli_session_01")
+        mgr1.load()
+        for i in range(6):
+            mgr1.update_context_state(
+                {
+                    "raw_text": f"Giao cho anh Tuấn hoàn thành hạng mục số {i} cho kiến trúc RooM",
+                    "intent": "Assign_Action_Item",
+                    "slots": {"PER": "tuấn", "TASK": f"hạng mục số {i}", "TOPIC": "Kiến trúc RooM"},
+                    "timestamp": f"2026-12-08T10:0{i}:00Z",
+                },
+                speaker_id="Speaker_1",
+            )
+        mgr1.close()
+
+        # Phiên khởi động lại cùng session_id -> tự động khôi phục RAM từ SQLite
+        mgr2 = Module5MeetingContextManager(max_working_turns=5, session_id="cli_session_01")
+        restored = mgr2.load()
+        assert restored == 6
+        assert len(mgr2.working_context) == 5
+        assert "hạng mục số 1" in mgr2.working_context[0].content
+        assert "hạng mục số 5" in mgr2.working_context[-1].content
+        assert len(mgr2.archival_decisions) == 6
+        assert len(mgr2.rolling_summaries) == 1
+        assert "Kiến trúc RooM" in mgr2.current_topic
+        assert mgr2.speaker_profiles["Speaker_1"]["turn_count"] == 6
+        mgr2.close()
+
+        # Tùy chọn restore_from_db=False giữ RAM sạch
+        mgr3 = Module5MeetingContextManager(max_working_turns=5, session_id="cli_session_01")
+        assert mgr3.load(restore_from_db=False) == 0
+        assert len(mgr3.working_context) == 0
+        assert len(mgr3.archival_decisions) == 0
+        mgr3.close()
+
+        # Session khác không bị lẫn dữ liệu
+        mgr_other = Module5MeetingContextManager(max_working_turns=5, session_id="cli_session_02")
+        assert mgr_other.load() == 0
+        assert len(mgr_other.working_context) == 0
+        mgr_other.close()

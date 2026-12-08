@@ -33,6 +33,7 @@ VAD_THETA_START        = 0.50    # Ngưỡng mở cổng (P_start)
 VAD_THETA_END          = 0.35    # Ngưỡng đóng cổng (P_end)
 AGC_TARGET_DBFS        = -18.0   # Mức RMS mục tiêu sau AGC (dBFS)
 HPF_CUTOFF_HZ          = 80.0    # High-pass filter cutoff (Hz)
+AUDIO_ENABLE_DEEPFILTER = True   # Bật DeepFilterNet3 (48kHz buffered) cho khử ồn sâu
 
 # ---------------------------------------------------------------------------
 # Module 2 – Wake-word Detector (CPU, ONNX int8, <3.5ms/frame)
@@ -40,7 +41,7 @@ HPF_CUTOFF_HZ          = 80.0    # High-pass filter cutoff (Hz)
 # ---------------------------------------------------------------------------
 WAKEWORD_MODEL_PATH    = str(BASE_DIR / "models" / "ai_star_light_openwakeword.onnx")
 WAKEWORD_THRESHOLD     = 0.75    # θ_wake ≥ 0.75 theo blueprint Mục 4.1
-WAKEWORD_HYSTERESIS_MS = 300     # Cửa sổ làm mượt Hysteresis (ms)
+WAKEWORD_HYSTERESIS_MS = 192     # Cửa sổ làm mượt Hysteresis (6 frames × 32ms = 192ms)
 
 # ---------------------------------------------------------------------------
 # Module 3 – Streaming ASR (GPU, ~900MB VRAM)
@@ -76,7 +77,7 @@ CONTEXT_ARCHIVAL_PATH           = str(BASE_DIR / "data" / "archival_memory.db")
 # ---------------------------------------------------------------------------
 LLM_MODEL_PATH          = str(BASE_DIR / "models" / "qwen2.5")
 LLM_MODEL_NAME          = "Qwen2.5-3B-Instruct"    # KHÔNG dùng 7B – vượt VRAM 4GB
-LLM_MODEL_FILE          = "Qwen2.5-3B-Instruct-Q4_K_M.gguf"  # GGUF int4 ~2.2 GB
+LLM_MODEL_FILE          = "qwen2.5-3b-instruct-q4_k_m.gguf"  # GGUF int4 ~2.2 GB (khớp tên chữ thường chuẩn Linux/Docker)
 LLM_MAX_NEW_TOKENS      = 512
 LLM_TEMPERATURE         = 0.7
 LLM_TOP_P               = 0.9
@@ -95,14 +96,15 @@ RAG_TOP_K               = 5              # K trong Hit Rate@K=3 KPI
 # Đặc tả: blueprint Mục 6 – MOS ≥ 4.18, TTFS < 100ms trên CPU
 # ---------------------------------------------------------------------------
 TTS_MODEL_PATH          = str(BASE_DIR / "models" / "kokoro_tts" / "kokoro-82m-vi.onnx")
+TTS_LENGTH_SCALE        = 1.50   # Làm chậm tốc độ đọc (~1.5x duration) cho âm tiết tiếng Việt rõ chữ
 WEBSOCKET_HOST          = "0.0.0.0"
 WEBSOCKET_PORT          = 8765
 
 # ---------------------------------------------------------------------------
 # Pipeline Orchestrator & Playback Lock (Giai đoạn 1)
 # ---------------------------------------------------------------------------
-PIPELINE_LISTEN_TIMEOUT_SEC     = 10.0  # Timeout chờ người dùng nói sau wake-word
-PIPELINE_PROCESSING_TIMEOUT_SEC = 15.0  # Timeout chống treo khi đang xử lý NLU/RAG/LLM
+PIPELINE_LISTEN_TIMEOUT_SEC     = 12.0  # Timeout chờ người dùng nói sau wake-word
+PIPELINE_PROCESSING_TIMEOUT_SEC = 35.0  # Timeout chống treo khi đang xử lý NLU/RAG/LLM
 AUDIO_POST_TTS_COOLDOWN_MS      = 250   # Khoảng xả vang sau khi phát hết TTS audio (ms)
 
 # ---------------------------------------------------------------------------

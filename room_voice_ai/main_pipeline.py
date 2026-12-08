@@ -73,15 +73,17 @@ class RooMPipeline:
     """
 
     # Timeout chờ người dùng nói (giây) sau khi wake-word & timeout xử lý
-    LISTEN_TIMEOUT = float(getattr(settings, "PIPELINE_LISTEN_TIMEOUT_SEC", 10.0))
-    PROCESSING_TIMEOUT = float(getattr(settings, "PIPELINE_PROCESSING_TIMEOUT_SEC", 15.0))
+    LISTEN_TIMEOUT = float(getattr(settings, "PIPELINE_LISTEN_TIMEOUT_SEC", 12.0))
+    PROCESSING_TIMEOUT = float(getattr(settings, "PIPELINE_PROCESSING_TIMEOUT_SEC", 35.0))
     POST_TTS_COOLDOWN_SEC = float(getattr(settings, "AUDIO_POST_TTS_COOLDOWN_MS", 250)) / 1000.0
+    MAX_LISTEN_EXTENSIONS = 3
 
     def __init__(self, session_id: str = "default_session") -> None:
         self.session_id = session_id
         self.bus        = EventBus.get_instance()
         self.state      = PipelineState.IDLE
         self._listen_timer: asyncio.TimerHandle | None = None
+        self._listen_extensions: int = 0
         self._processing_timer: asyncio.TimerHandle | None = None
         self._playback_unlock_task: asyncio.Task[None] | None = None
         self._bg_tasks: set[asyncio.Task[Any]] = set()
@@ -157,6 +159,7 @@ class RooMPipeline:
     async def _on_wake_word(self, payload: WakeWordPayload) -> None:
         if self.state != PipelineState.IDLE:
             return
+        self._listen_extensions = 0
         await self._transition_and_gate(PipelineState.LISTENING, reason="WAKE_WORD")
         self._start_listen_timer()
 
@@ -169,9 +172,12 @@ class RooMPipeline:
             self._start_processing_timer()
 
     async def _on_nlu_output(self, payload: NLUOutputPayload) -> None:
-        if self.state == PipelineState.PROCESSING and not payload.route_to_context_manager:
+        if self.state == PipelineState.PROCESSING and (
+            not payload.route_to_context_manager or not payload.route_to_ai_brain
+        ):
             self._cancel_processing_timer()
-            await self._transition_and_gate(PipelineState.IDLE, reason="NLU_SKIPPED")
+            reason = "NLU_SKIPPED" if not payload.route_to_context_manager else "BRAIN_SKIPPED"
+            await self._transition_and_gate(PipelineState.IDLE, reason=reason)
 
     async def _on_brain_response(self, payload: BrainResponsePayload) -> None:
         if payload.is_streaming:
@@ -192,8 +198,11 @@ class RooMPipeline:
         if self.state != PipelineState.RESPONDING:
             await self._transition_and_gate(PipelineState.RESPONDING, reason="TTS_PLAYBACK")
         audio_bytes = getattr(payload, "audio_bytes", b"") or b""
+        rem_sec = getattr(payload, "remaining_playback_sec", None)
         # Output audio chuẩn 24,000 Hz, mono, int16 (2 bytes/sample)
-        audio_duration_sec = len(audio_bytes) / float(24000 * 2)
+        audio_duration_sec = (
+            float(rem_sec) if rem_sec is not None else (len(audio_bytes) / float(24000 * 2))
+        )
         self._schedule_playback_unlock(playback_seconds=audio_duration_sec, override_existing=True)
 
     async def _on_error(self, error_payload) -> None:
@@ -259,13 +268,35 @@ class RooMPipeline:
         self._cancel_playback_unlock()
 
     async def _on_listen_timeout(self) -> None:
-        """Hết thời gian chờ người dùng nói → force finalize và chống treo LISTENING."""
+        """Hết thời gian chờ người dùng nói → gia hạn tối đa 3 lần nếu đang nói, ngược lại finalize."""
         if self.state == PipelineState.LISTENING:
+            if getattr(self.module3, "_has_spoken_in_turn", False) and self._listen_extensions < self.MAX_LISTEN_EXTENSIONS:
+                self._listen_extensions += 1
+                logger.info(
+                    f"[Pipeline] Người dùng vẫn đang nói → gia hạn Listen thêm 6s "
+                    f"(lần {self._listen_extensions}/{self.MAX_LISTEN_EXTENSIONS})."
+                )
+                loop = asyncio.get_event_loop()
+                self._listen_timer = loop.call_later(
+                    6.0,
+                    lambda: self._track_task(self._on_listen_timeout()),
+                )
+                return
             logger.info("[Pipeline] Listen timeout – forcing finalize.")
             await self.module3.finalize()
             if self.state == PipelineState.LISTENING:
                 logger.info("[Pipeline] No speech finalized after timeout → returning to IDLE.")
                 await self._transition_and_gate(PipelineState.IDLE, reason="LISTEN_TIMEOUT_EMPTY")
+
+    async def stop_playback_lock(self) -> None:
+        """Mở khóa Playback Lock & ngắt sinh/đọc ngay lập tức nhưng KHÔNG xóa trí nhớ Module 5."""
+        self._cancel_playback_unlock()
+        self._cancel_processing_timer()
+        self.module6.cancel_active_generation()
+        await self.module7._on_pipeline_reset(None)
+        await self.module3._on_reset(None)
+        if self.state != PipelineState.IDLE:
+            await self._transition_and_gate(PipelineState.IDLE, reason="TTS_STOPPED_BY_USER")
 
     async def _on_processing_timeout(self) -> None:
         """Chống deadlock nếu quá thời gian xử lý NLU/RAG/LLM mà chưa có phản hồi."""

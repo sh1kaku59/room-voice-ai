@@ -216,6 +216,32 @@ class TestModule6EventBusIntegration:
         assert len(final) == 1
         assert len(final[0].text) > 0
         assert final[0].session_id == "bus_session"
+        assert "rag_ms" in final[0].metadata
+        assert "ttft_ms" in final[0].metadata
+        assert "speed_tokens_per_sec" in final[0].metadata
+        assert final[0].metadata["tokens_generated"] == len(streaming)
+
+    @pytest.mark.asyncio
+    async def test_short_chitchat_caps_max_tokens_and_prompt(self):
+        brain = Module6AIBrainRAG(session_id="test_chitchat_cap")
+        captured_max_tokens: list[int | None] = []
+        orig_stream = brain._stream_generate
+
+        async def spy_stream(prompt, tool_name=None, tool_args=None, retrieved_docs=None, expected_epoch=None, max_tokens=None):
+            captured_max_tokens.append(max_tokens)
+            async for tok in orig_stream(prompt, tool_name, tool_args, retrieved_docs, expected_epoch, max_tokens):
+                yield tok
+
+        brain._stream_generate = spy_stream  # type: ignore[method-assign]
+        nlu = NLUOutputPayload(
+            session_id="test_chitchat_cap",
+            raw_text="Cảm ơn các em nhá.",
+            intent="Chitchat_Clarification",
+        )
+        ctx = ContextPayload(session_id="test_chitchat_cap", nlu_output=nlu)
+        await brain._on_context_ready(ctx)
+
+        assert captured_max_tokens == [160]
 
     def test_routing_execution_paths(self):
         brain = Module6AIBrainRAG()
@@ -239,3 +265,48 @@ class TestModule6EventBusIntegration:
         ctx_tech = ContextPayload(nlu_output=nlu_tech)
         needs_rag_tech, _, _ = brain.route_execution_path(ctx_tech)
         assert needs_rag_tech is True
+
+        # Fallback query with "bảy mô hình" even if Chitchat_Clarification -> needs rag
+        nlu_models = NLUOutputPayload(
+            raw_text="Bạn hãy cho tôi biết mô hình bảy mô hình hiện tại đang áp dụng là những mô hình nào.",
+            intent="Chitchat_Clarification",
+        )
+        ctx_models = ContextPayload(nlu_output=nlu_models)
+        needs_rag_models, _, _ = brain.route_execution_path(ctx_models)
+        assert needs_rag_models is True
+
+    @pytest.mark.asyncio
+    async def test_rag_retrieves_kb06_and_respects_top_k_five(self):
+        brain = Module6AIBrainRAG(session_id="test_kb06")
+        nlu = NLUOutputPayload(
+            raw_text="7 mô hình AI hiện tại đang áp dụng trong hệ thống RooM là những mô hình nào?",
+            intent="Query_Project_Knowledge",
+        )
+        ctx = ContextPayload(session_id="test_kb06", nlu_output=nlu)
+        out = await brain.execute_reasoning_and_rag(ctx)
+        assert out["retrieved_docs_count"] > 3
+        assert any(d.get("id") == "KB-06" for d in ctx.retrieved_docs)
+
+    def test_gguf_case_insensitive_path_resolution(self, tmp_path):
+        """Kiểm thử đồng bộ tên tệp GGUF và dò không phân biệt hoa-thường cho Linux/Docker."""
+        from configs import settings
+
+        assert settings.LLM_MODEL_FILE == "qwen2.5-3b-instruct-q4_k_m.gguf"
+
+        model_dir = tmp_path / "qwen2.5"
+        model_dir.mkdir()
+        actual_gguf = model_dir / "qwen2.5-3b-instruct-q4_k_m.gguf"
+        actual_gguf.write_bytes(b"GGUF_MOCK_WEIGHTS")
+
+        # Đường dẫn viết hoa kiểu cũ vẫn dò đúng tệp chữ thường thực tế
+        uppercase_cfg = str(model_dir / "Qwen2.5-3B-Instruct-Q4_K_M.gguf")
+        resolved = Module6AIBrainRAG.resolve_gguf_model_path(uppercase_cfg)
+        assert resolved.lower() == str(actual_gguf).lower()
+
+        # Nếu tên khác nhưng cùng thư mục có *.gguf -> fallback về tệp *.gguf sẵn có
+        alt_cfg = str(model_dir / "custom_qwen.gguf")
+        assert Module6AIBrainRAG.resolve_gguf_model_path(alt_cfg) == str(actual_gguf)
+
+        # Thư mục không tồn tại -> giữ nguyên để rơi về Mock mode an toàn
+        missing_cfg = str(tmp_path / "nonexistent" / "missing.gguf")
+        assert Module6AIBrainRAG.resolve_gguf_model_path(missing_cfg) == missing_cfg

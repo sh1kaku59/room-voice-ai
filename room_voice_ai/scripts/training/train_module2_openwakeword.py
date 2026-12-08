@@ -31,6 +31,7 @@ import random
 import shutil
 import sys
 import time
+import wave
 from pathlib import Path
 from typing import Any
 
@@ -75,7 +76,11 @@ HOP_MS         = 10                                          # 10 ms
 FFT_SIZE       = int(FFT_WINDOW_MS * SAMPLE_RATE / 1000)     # 400 samples
 HOP_SIZE       = int(HOP_MS * SAMPLE_RATE / 1000)            # 160 samples
 N_FFT_BINS     = FFT_SIZE // 2 + 1                           # 201 bins
-N_FRAMES       = 129                                         # 129 frames chuẩn (1, 129, 80)
+N_FRAMES              = 129                                  # 129 frames chuẩn (1, 129, 80)
+N_TOTAL_FRAMES        = (WINDOW_SAMPLES - FFT_SIZE) // HOP_SIZE + 1  # 148
+ACTIVE_START_SAMPLE   = (N_TOTAL_FRAMES - N_FRAMES) * HOP_SIZE       # 3,040
+ACTIVE_WINDOW_SAMPLES = (N_FRAMES - 1) * HOP_SIZE + FFT_SIZE         # 20,880 samples = 1.305s (khớp 129 frames mới nhất)
+ACTIVE_TAIL_PAD       = WINDOW_SAMPLES - ACTIVE_START_SAMPLE - ACTIVE_WINDOW_SAMPLES  # 80
 
 # Keyword variants (spec §5)
 KEYWORD_VARIANTS = [
@@ -122,27 +127,116 @@ def _resample_audio(audio: np.ndarray, orig_sr: int, target_sr: int) -> np.ndarr
     return np.interp(indices, np.arange(len(audio), dtype=np.float64), audio).astype(np.float32)
 
 
-def wav_to_float32(wav_path: Path) -> np.ndarray:
+def _trim_active_speech(audio: np.ndarray, is_mobile_clip: bool = False) -> np.ndarray:
     """
-    Đọc file WAV / MP3 → float32 16kHz mono.
-    Sử dụng `io.BytesIO` để tương thích 100% với đường dẫn tiếng Việt Unicode trên Windows.
+    Cắt bỏ khoảng lặng hai đầu, tiếng chạm nút Stop ở 0.28s cuối của file điện thoại (.m4a/.aac)
+    và tiếng nhấn phím rời rạc ở rìa clip để giữ đúng vùng giọng nói có năng lượng chính (<= 1.40s).
+    """
+    if len(audio) == 0:
+        return audio
+
+    work = (
+        audio[: -int(0.28 * SAMPLE_RATE)]
+        if (is_mobile_clip and len(audio) > int(1.0 * SAMPLE_RATE))
+        else audio
+    )
+    frame_len = int(0.02 * SAMPLE_RATE)  # 20 ms = 320 samples
+    n_frames = len(work) // frame_len
+    if n_frames < 5:
+        return work
+
+    frames = work[: n_frames * frame_len].reshape(n_frames, frame_len)
+    rms = np.sqrt(np.mean(frames ** 2, axis=1))
+    noise_fl = float(np.percentile(rms, 25))
+    peak_rms = float(np.percentile(rms, 98))
+    thr = max(noise_fl * 2.2, peak_rms * 0.12, 0.015)
+
+    active_idx = np.where(rms >= thr)[0]
+    if len(active_idx) == 0:
+        return work
+
+    # Nhóm các cụm khung tiếng nói cách nhau tối đa 12 frames (240 ms)
+    islands: list[tuple[int, int]] = []
+    start_f = int(active_idx[0])
+    prev_f = int(active_idx[0])
+    for cur in active_idx[1:]:
+        cur_i = int(cur)
+        if cur_i - prev_f > 12:
+            islands.append((start_f, prev_f))
+            start_f = cur_i
+        prev_f = cur_i
+    islands.append((start_f, prev_f))
+
+    # Loại tiếng nhấn phím / chạm màn hình ngắn (<= 160 ms) nằm cô lập ở rìa đầu/cuối clip
+    kept = [
+        isl
+        for isl in islands
+        if not ((isl[1] - isl[0] + 1) <= 8 and (isl[0] <= 8 or isl[1] >= n_frames - 10))
+    ]
+    if not kept:
+        kept = islands
+
+    pad_samp = int(0.05 * SAMPLE_RATE)
+    st = max(0, kept[0][0] * frame_len - pad_samp)
+    en = min(len(work), (kept[-1][1] + 1) * frame_len + pad_samp)
+    seg = work[st:en]
+
+    max_samples = int(1.40 * SAMPLE_RATE)
+    if len(seg) > max_samples:
+        step = int(0.02 * SAMPLE_RATE)
+        best_e = -1.0
+        best_o = 0
+        for offset in range(0, len(seg) - max_samples + 1, step):
+            energy = float(np.sum(seg[offset : offset + max_samples] ** 2))
+            if energy > best_e:
+                best_e = energy
+                best_o = offset
+        seg = seg[best_o : best_o + max_samples]
+    return seg.astype(np.float32)
+
+
+def wav_to_float32(wav_path: Path, trim_silence: bool = True) -> np.ndarray:
+    """
+    Đọc file WAV / MP3 / M4A (iPhone Voice Memos) → float32 16kHz mono.
+    Sử dụng `io.BytesIO` + `soundfile`, tự động fallback sang PyAV (`av`) cho `.m4a`/`.aac`.
     """
     if not wav_path.exists() or wav_path.stat().st_size == 0:
         return np.zeros(0, dtype=np.float32)
 
     try:
-        import soundfile as sf  # type: ignore
         raw_bytes = wav_path.read_bytes()
-        audio, sr = sf.read(io.BytesIO(raw_bytes), dtype="float32")
-        if audio.ndim > 1:
-            audio = audio.mean(axis=1)
-        audio = _resample_audio(audio, sr, SAMPLE_RATE)
-        # Cắt bỏ khoảng lặng thừa ở hai đầu của file TTS
-        active_idx = np.where(np.abs(audio) > 0.008)[0]
-        if len(active_idx) > 100:
-            start_i = max(0, int(active_idx[0]) - int(0.04 * SAMPLE_RATE))
-            end_i = min(len(audio), int(active_idx[-1]) + int(0.04 * SAMPLE_RATE))
-            audio = audio[start_i:end_i]
+        audio: np.ndarray
+
+        try:
+            import soundfile as sf  # type: ignore
+
+            audio_sf, sr_sf = sf.read(io.BytesIO(raw_bytes), dtype="float32")
+            audio_np = np.asarray(audio_sf, dtype=np.float32)
+            if audio_np.ndim > 1:
+                audio_np = audio_np.mean(axis=1)
+            audio = _resample_audio(audio_np, sr_sf, SAMPLE_RATE)
+        except Exception:
+            import av  # type: ignore
+
+            resampler = av.AudioResampler(format="flt", layout="mono", rate=SAMPLE_RATE)
+            chunks: list[np.ndarray] = []
+            with av.open(io.BytesIO(raw_bytes), mode="r") as container:
+                for frame in container.decode(audio=0):
+                    for out_frame in resampler.resample(frame):
+                        chunks.append(out_frame.to_ndarray().reshape(-1).astype(np.float32))
+                for out_frame in resampler.resample(None):
+                    chunks.append(out_frame.to_ndarray().reshape(-1).astype(np.float32))
+            if not chunks:
+                return np.zeros(0, dtype=np.float32)
+            audio = np.concatenate(chunks).astype(np.float32)
+
+        if len(audio) == 0:
+            return np.zeros(0, dtype=np.float32)
+
+        if trim_silence:
+            is_mobile = wav_path.suffix.lower() in {".m4a", ".aac", ".mp4"}
+            audio = _trim_active_speech(audio, is_mobile_clip=is_mobile)
+
         max_amp = float(np.max(np.abs(audio)))
         if max_amp > 1e-6:
             audio = (audio / max_amp * 0.85).astype(np.float32)
@@ -209,12 +303,58 @@ def apply_room_impulse_response(audio: np.ndarray, rt60: float = 0.22) -> np.nda
     return (out / max_val * float(np.max(np.abs(audio)))).astype(np.float32)
 
 
-def add_background_noise(audio: np.ndarray, snr_db: float) -> np.ndarray:
-    """Trộn nhiễu nền phòng họp (máy lạnh, quạt, tạp âm hội trường) theo mức SNR ∈ [-5, 20] dB."""
-    signal_power = float(np.mean(audio ** 2)) + 1e-9
+def _design_hpf_80hz() -> tuple[np.ndarray, np.ndarray]:
+    """Thiết kế Butterworth HPF bậc 2 cutoff 80 Hz @ 16 kHz đồng bộ Module 1."""
+    try:
+        from scipy.signal import butter  # type: ignore
+
+        ba: Any = butter(N=2, Wn=80.0 / (SAMPLE_RATE / 2.0), btype="high")
+        return np.asarray(ba[0], dtype=np.float64), np.asarray(ba[1], dtype=np.float64)
+    except ImportError:
+        b = np.array([0.99446179, -1.98892358, 0.99446179], dtype=np.float64)
+        a = np.array([1.0, -1.98876926, 0.98908513], dtype=np.float64)
+        return b, a
+
+
+_HPF_B, _HPF_A = _design_hpf_80hz()
+
+
+def _apply_hpf_80hz(audio: np.ndarray) -> np.ndarray:
+    """Áp dụng IIR Butterworth HPF 80 Hz đồng bộ phổ đầu vào từ `Module1.aec_hpf_agc`."""
+    if len(audio) < 8:
+        return audio.astype(np.float32)
+    try:
+        from scipy.signal import lfilter  # type: ignore
+
+        out = lfilter(_HPF_B, _HPF_A, audio.astype(np.float64))
+        return np.clip(out, -1.0, 1.0).astype(np.float32)
+    except ImportError:
+        return audio.astype(np.float32)
+
+
+def _apply_fade(audio: np.ndarray, fade_samples: int = 320) -> np.ndarray:
+    """Làm mượt biên 20 ms hai đầu tránh xung bước nhảy khi cắt ghép âm thanh."""
+    if len(audio) < 8:
+        return audio.astype(np.float32)
+    out = audio.astype(np.float32).copy()
+    fade = min(fade_samples, len(out) // 3)
+    if fade > 1:
+        ramp = np.linspace(0.0, 1.0, fade, dtype=np.float32)
+        out[:fade] *= ramp
+        out[-fade:] *= ramp[::-1]
+    return out
+
+
+def add_background_noise(audio: np.ndarray, snr_db: float, use_active_rms: bool = False) -> np.ndarray:
+    """Trộn nhiễu nền phòng họp (máy lạnh, quạt, tạp âm hội trường) theo mức SNR."""
+    if use_active_rms:
+        active = audio[np.abs(audio) > 0.01]
+        ref_sig = active if len(active) >= 400 else audio
+    else:
+        ref_sig = audio
+    signal_power = float(np.mean(ref_sig ** 2)) + 1e-9
     noise_power = signal_power / (10.0 ** (snr_db / 10.0))
     white = np.random.normal(0.0, 1.0, len(audio)).astype(np.float32)
-    # Kết hợp nhiễu trắng và nhiễu tần số thấp (máy lạnh/quạt gió phòng họp)
     t = np.linspace(0.0, WINDOW_SEC, len(audio), endpoint=False, dtype=np.float32)
     hum = (
         0.4 * np.sin(2.0 * np.pi * random.uniform(50.0, 120.0) * t)
@@ -224,53 +364,262 @@ def add_background_noise(audio: np.ndarray, snr_db: float) -> np.ndarray:
     return np.clip(audio + hum, -1.0, 1.0).astype(np.float32)
 
 
-def _place_in_window(audio: np.ndarray, jitter: bool = True) -> np.ndarray:
-    """Đặt đoạn âm thanh từ khóa vào cửa sổ 1.5s (24,000 mẫu) với độ dịch thời gian ngẫu nhiên."""
+def _add_realistic_room_noise(audio: np.ndarray) -> np.ndarray:
+    """Trộn nhiễu cân bằng dựa trên năng lượng vùng có tiếng nói (45% mic tĩnh / 55% phòng họp)."""
+    snr_db = random.uniform(18.0, 34.0) if random.random() < 0.45 else random.uniform(0.0, 18.0)
+    return add_background_noise(audio, snr_db, use_active_rms=True)
+
+
+def _compute_align_pad_left(pad_total: int, jitter: bool, align_mode: str) -> int:
+    """Tính số mẫu zero-padding bên trái theo chế độ căn biên."""
+    if not jitter or align_mode == "center":
+        return pad_total // 2
+    if align_mode == "right":
+        pad_right = random.randint(0, min(pad_total, 4000))
+        return pad_total - pad_right
+    if align_mode == "left":
+        return random.randint(0, min(pad_total, 800))
+    return random.randint(0, pad_total)
+
+
+def _place_in_window_with_bounds(
+    audio: np.ndarray,
+    jitter: bool = True,
+    active_samples: int = WINDOW_SAMPLES,
+    align_mode: str = "random",
+) -> tuple[np.ndarray, int, int]:
+    """
+    Đặt đoạn âm thanh vào cửa sổ 1.5s (24,000 mẫu) và trả về `(window, start_idx, end_idx)`.
+    Khi `active_samples=ACTIVE_WINDOW_SAMPLES` (20,880 mẫu), vùng hoạt động được căn đúng
+    [ACTIVE_START_SAMPLE : WINDOW_SAMPLES - ACTIVE_TAIL_PAD] = [3040 : 23920) khớp `log_mel[-129:]`.
+    """
+    target_len = max(FFT_SIZE, min(active_samples, WINDOW_SAMPLES))
+    if target_len < WINDOW_SAMPLES:
+        left_origin = ACTIVE_START_SAMPLE if target_len == ACTIVE_WINDOW_SAMPLES else 0
+        right_outer = WINDOW_SAMPLES - left_origin - target_len
+        if len(audio) >= target_len:
+            step = 160
+            best_e = -1.0
+            best_o = 0
+            for offset in range(0, len(audio) - target_len + 1, step):
+                energy = float(np.sum(audio[offset : offset + target_len] ** 2))
+                if energy > best_e:
+                    best_e = energy
+                    best_o = offset
+            if jitter:
+                max_off = len(audio) - target_len
+                best_o = max(0, min(max_off, best_o + random.randint(-800, 800)))
+            core = audio[best_o : best_o + target_len].astype(np.float32)
+            kw_start = left_origin
+            kw_end = left_origin + target_len
+        else:
+            pad_total = target_len - len(audio)
+            pad_left = _compute_align_pad_left(pad_total, jitter, align_mode)
+            pad_right = pad_total - pad_left
+            core = np.pad(audio, (pad_left, pad_right)).astype(np.float32)
+            kw_start = left_origin + pad_left
+            kw_end = kw_start + len(audio)
+        win = np.pad(core, (left_origin, max(0, right_outer))).astype(np.float32)
+        if len(win) > WINDOW_SAMPLES:
+            win = win[:WINDOW_SAMPLES]
+        elif len(win) < WINDOW_SAMPLES:
+            win = np.pad(win, (0, WINDOW_SAMPLES - len(win))).astype(np.float32)
+        return win, kw_start, min(WINDOW_SAMPLES, kw_end)
+
     if len(audio) >= WINDOW_SAMPLES:
         if not jitter:
             start = (len(audio) - WINDOW_SAMPLES) // 2
         else:
             max_offset = len(audio) - WINDOW_SAMPLES
             start = random.randint(0, max(0, max_offset))
-        return audio[start : start + WINDOW_SAMPLES].astype(np.float32)
+        return audio[start : start + WINDOW_SAMPLES].astype(np.float32), 0, WINDOW_SAMPLES
 
     pad_total = WINDOW_SAMPLES - len(audio)
-    if jitter:
-        pad_left = random.randint(0, pad_total)
-    else:
-        pad_left = pad_total // 2
+    pad_left = _compute_align_pad_left(pad_total, jitter, align_mode)
     pad_right = pad_total - pad_left
-    return np.pad(audio, (pad_left, pad_right)).astype(np.float32)
+    win = np.pad(audio, (pad_left, pad_right)).astype(np.float32)
+    return win, pad_left, pad_left + len(audio)
+
+
+def _place_in_window(
+    audio: np.ndarray,
+    jitter: bool = True,
+    active_samples: int = WINDOW_SAMPLES,
+    align_mode: str = "random",
+) -> np.ndarray:
+    """Đặt đoạn âm thanh vào cửa sổ 1.5s (24,000 mẫu)."""
+    win, _, _ = _place_in_window_with_bounds(
+        audio, jitter=jitter, active_samples=active_samples, align_mode=align_mode
+    )
+    return win
+
+
+NEGATIVE_SPEECH_PHRASES: list[str] = [
+    "Bạn hãy cho tôi biết tiến độ công việc tuần này.",
+    "Anh Tuấn kiểm tra lại lỗi API gRPC trước năm giờ chiều nay.",
+    "Tôi muốn hỏi kiến trúc hệ thống hiện tại gồm những phần nào?",
+    "Hãy lên kế hoạch thực thi cho thứ ba tuần sau nhé.",
+    "Bài báo cáo hôm nay khá dài nhưng nội dung rất rõ ràng.",
+    "Ánh sáng trong phòng họp hơi chói, bạn chỉnh lại giúp nhé.",
+    "Làng nghề truyền thống đang áp dụng công nghệ số rất hiệu quả.",
+    "Cảm ơn mọi người đã tham gia cuộc họp ngày hôm nay.",
+    "Chúng ta cần tối ưu độ trễ suy luận trên GPU bốn gigabyte.",
+    "Quy trình giao việc mới yêu cầu ghi rõ người phụ trách.",
+    "Hãy tóm tắt lại những quyết định quan trọng vừa thống nhất.",
+    "Bạn có thể tra cứu tài liệu kỹ thuật trong kho tri thức không?",
+    "Ai sẽ chịu trách nhiệm triển khai dịch vụ xác thực người dùng?",
+    "Sáng mai chín giờ chúng ta sẽ họp lại để kiểm tra tiến độ.",
+    "Xin chào cả nhóm, hôm nay chúng ta bắt đầu đúng giờ nhé.",
+    "Phần âm thanh lọc ồn hoạt động khá ổn định trong phòng kín.",
+    "Tôi đang thử nghiệm nhận dạng giọng nói tiếng Việt thời gian thực.",
+    "Hãy gửi email tóm tắt biên bản cuộc họp cho các thành viên.",
+    "Mọi nhiệm vụ ưu tiên cao cần hoàn thành trước cuối tuần.",
+    "Bạn nói chậm lại một chút để mọi người dễ theo dõi hơn.",
+    "Kiểm tra lại kết nối cơ sở dữ liệu và bộ nhớ ngữ cảnh.",
+    "Hệ thống xử lý đa luồng trên CPU khá nhẹ và tiết kiệm bộ nhớ.",
+    "Hôm nay thời tiết ngoài trời khá mát mẻ và dễ chịu.",
+    "Đừng quên cập nhật trạng thái công việc lên bảng theo dõi.",
+    "Giải thích ngắn gọn khái niệm tìm kiếm lai là gì.",
+    "Nếu không còn ý kiến nào khác, cuộc họp có thể kết thúc tại đây.",
+    "Tôi nghe thấy tiếng quạt gió hơi lớn ở phía bên trái phòng.",
+    "Hãy xuất biên bản cuộc họp ra định dạng văn bản chuẩn.",
+    "Phiên bản mới đã khắc phục được lỗi ngắt câu quá sớm.",
+    "Bạn ơi kiểm tra giúp mình xem loa ngoài đã bật chưa.",
+    "Công việc này cần phối hợp giữa nhóm hạ tầng và nhóm ứng dụng.",
+    "Tài liệu hướng dẫn sử dụng đã được bổ sung đầy đủ hơn.",
+    "Mục tiêu chính trong tháng này là giảm thiểu nhận nhầm từ khóa.",
+    "Hãy lắng nghe kỹ yêu cầu rồi mới bắt đầu phân tích dữ liệu.",
+    "Mọi người nghỉ giải lao năm phút trước khi sang nội dung tiếp theo.",
+]
+
+
+def _save_wav_pcm16(path: Path, audio_f32: np.ndarray, sr: int = SAMPLE_RATE) -> None:
+    pcm = (np.clip(audio_f32, -1.0, 1.0) * 32767.0).astype(np.int16)
+    with wave.open(str(path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(pcm.tobytes())
+
+
+def load_positive_base_pools() -> tuple[list[np.ndarray], list[np.ndarray]]:
+    """
+    Nạp riêng 2 nguồn Positive:
+      - user_waveforms: mẫu giọng thật của người dùng (`base_user_*`, `base_iphone_*`)
+      - synth_waveforms: mẫu Neural TTS (`base_*` còn lại) kèm biến thể dịch cao độ nhẹ
+    """
+    POS_DIR.mkdir(parents=True, exist_ok=True)
+    user_waveforms: list[np.ndarray] = []
+    synth_waveforms: list[np.ndarray] = []
+
+    for audio_path in sorted(POS_DIR.glob("base_*.*")):
+        wav = wav_to_float32(audio_path, trim_silence=True)
+        if len(wav) < int(0.3 * SAMPLE_RATE):
+            continue
+        low_name = audio_path.name.lower()
+        is_user = low_name.startswith(("base_user_", "base_iphone_"))
+        if is_user:
+            user_waveforms.append(wav)
+        else:
+            synth_waveforms.append(wav)
+        logger.info(
+            f"[Base {'User Voice' if is_user else 'Neural TTS'}] Đã nạp '{audio_path.name}' "
+            f"({len(wav)} samples / {len(wav)/SAMPLE_RATE:.2f}s)"
+        )
+
+    if user_waveforms:
+        seed_user = list(user_waveforms)
+        for w in seed_user:
+            user_waveforms.append(apply_pitch_shift(w, -1.5))
+            user_waveforms.append(apply_pitch_shift(w, +1.5))
+
+    if synth_waveforms:
+        seed_wavs = list(synth_waveforms)
+        for w in seed_wavs:
+            synth_waveforms.append(apply_pitch_shift(w, -3.5))
+            synth_waveforms.append(apply_pitch_shift(w, -2.0))
+            synth_waveforms.append(apply_pitch_shift(w, +2.0))
+
+    return user_waveforms, synth_waveforms
 
 
 def load_real_neural_base_waveforms() -> list[np.ndarray]:
     """
-    Nạp tất cả các file giọng đọc Neural thật (`base_*.mp3`, `base_*.wav`) từ `POS_DIR`.
-     đồng thời bổ sung các biến thể giọng Nam/Nữ nếu file gốc trên đĩa bị rỗng (0 byte).
+    Nạp tất cả các file giọng đọc thật & Neural (`base_*.wav`, `base_*.mp3`, `base_*.m4a`) từ `POS_DIR`.
     """
-    POS_DIR.mkdir(parents=True, exist_ok=True)
-    base_waveforms: list[np.ndarray] = []
+    user_wavs, synth_wavs = load_positive_base_pools()
+    return user_wavs + synth_wavs
 
-    for mp3_path in sorted(POS_DIR.glob("base_*.*")):
-        wav = wav_to_float32(mp3_path)
-        if len(wav) >= int(0.3 * SAMPLE_RATE):
-            base_waveforms.append(wav)
-            logger.info(
-                f"[Base Neural TTS] Đã nạp '{mp3_path.name}' ({len(wav)} samples / {len(wav)/SAMPLE_RATE:.2f}s)"
-            )
 
-    # Nếu có mẫu giọng Nữ gốc (HoaiMyNeural), tạo thêm các biến thể giọng Nam (NamMinhNeural)
-    # và biến thể ngữ điệu vùng miền để làm giàu nguồn giọng Neural cơ sở
-    if base_waveforms:
-        seed_wavs = list(base_waveforms)
-        for w in seed_wavs:
-            # Giọng Nam trầm (-3.5 semitones) và giọng Nam trung (-2.0 semitones)
-            base_waveforms.append(apply_pitch_shift(w, -3.5))
-            base_waveforms.append(apply_pitch_shift(w, -2.0))
-            # Giọng Nữ cao (+2.0 semitones)
-            base_waveforms.append(apply_pitch_shift(w, +2.0))
+def load_negative_base_pools() -> tuple[list[np.ndarray], list[np.ndarray]]:
+    """
+    Nạp riêng 2 nguồn câu nói tiếng Việt KHÔNG chứa wake-word từ `NEG_DIR`:
+      - user_neg_pool: mẫu giọng thật của người dùng (`base_user_neg_*`, `base_iphone_neg_*`)
+      - tts_neg_pool: 35 câu hội thoại offline tổng hợp bằng Kokoro-82M (`base_tts_neg_*.wav`)
+    Luôn bảo đảm có ít nhất 15 mẫu Kokoro đa dạng câu chữ ngay cả khi đã có mẫu thu người dùng.
+    """
+    NEG_DIR.mkdir(parents=True, exist_ok=True)
+    user_neg_pool: list[np.ndarray] = []
+    tts_neg_pool: list[np.ndarray] = []
+    existing_tts = sorted(NEG_DIR.glob("base_tts_neg_*.wav"))
 
-    return base_waveforms
+    if len(existing_tts) < 15:
+        try:
+            if str(BASE_DIR) not in sys.path:
+                sys.path.insert(0, str(BASE_DIR))
+            from src.module7_output.generator import Module7MultimodalOutputGenerator
+
+            tts_gen = Module7MultimodalOutputGenerator(session_id="kws_neg_synth")
+            tts_gen.load()
+            if not tts_gen._is_mock_tts:
+                logger.info(
+                    f"[Step 2] Sinh {len(NEGATIVE_SPEECH_PHRASES)} câu hội thoại Negative offline bằng Kokoro-82M..."
+                )
+                for idx, phrase in enumerate(NEGATIVE_SPEECH_PHRASES, start=1):
+                    out_wav = NEG_DIR / f"base_tts_neg_{idx:02d}.wav"
+                    if out_wav.exists() and out_wav.stat().st_size > 1000:
+                        continue
+                    pcm_bytes = tts_gen._synthesize_text_to_bytes(phrase)
+                    if pcm_bytes:
+                        pcm_f32 = np.frombuffer(pcm_bytes, dtype=np.int16).astype(np.float32) / 32768.0
+                        wav_16k = _resample_audio(pcm_f32, tts_gen.SAMPLE_RATE, SAMPLE_RATE)
+                        if len(wav_16k) >= int(0.4 * SAMPLE_RATE):
+                            _save_wav_pcm16(out_wav, wav_16k, SAMPLE_RATE)
+        except Exception as exc:
+            logger.warning(f"[Step 2] Không thể tổng hợp negative speech offline: {exc}")
+
+    for neg_path in sorted(NEG_DIR.glob("base_*.*")):
+        wav = wav_to_float32(neg_path, trim_silence=False)
+        if len(wav) < int(0.4 * SAMPLE_RATE):
+            continue
+        low_name = neg_path.name.lower()
+        if low_name.startswith(("base_user_neg_", "base_iphone_neg_")):
+            user_neg_pool.append(wav)
+        else:
+            tts_neg_pool.append(wav)
+
+    if user_neg_pool:
+        seed_user = list(user_neg_pool)
+        for w in seed_user:
+            user_neg_pool.append(apply_pitch_shift(w, -1.5))
+            user_neg_pool.append(apply_pitch_shift(w, +1.5))
+
+    if tts_neg_pool:
+        seed_tts = list(tts_neg_pool)
+        for w in seed_tts:
+            tts_neg_pool.append(apply_pitch_shift(w, -3.0))
+            tts_neg_pool.append(apply_pitch_shift(w, +2.5))
+
+    logger.info(
+        f"[Step 2] Đã nạp {len(user_neg_pool)} clip User Negative + {len(tts_neg_pool)} clip Kokoro Negative từ {NEG_DIR}"
+    )
+    return user_neg_pool, tts_neg_pool
+
+
+def load_real_negative_speech_waveforms() -> list[np.ndarray]:
+    """Wrapper tương thích ngược trả về toàn bộ mẫu giọng nói Negative thực tế."""
+    user_neg_pool, tts_neg_pool = load_negative_base_pools()
+    return user_neg_pool + tts_neg_pool
 
 
 def _synthesize_harmonic_wakeword_sample(t: np.ndarray) -> np.ndarray:
@@ -305,74 +654,251 @@ def _synthesize_harmonic_wakeword_sample(t: np.ndarray) -> np.ndarray:
     return (speech_signal / max_val * random.uniform(0.55, 0.95)).astype(np.float32)
 
 
-def generate_positive_samples_hybrid(n_samples: int = 2500) -> int:
+def _extract_random_active_subclip(clip: np.ndarray, dur_samples: int) -> np.ndarray:
+    """Trích ngẫu nhiên 1 đoạn có tiếng nói thật từ clip hội thoại dài `dur_samples`."""
+    if len(clip) <= dur_samples:
+        return clip.astype(np.float32).copy()
+
+    frame_len = 320  # 20ms @ 16kHz
+    n_frames = len(clip) // frame_len
+    if n_frames >= 5:
+        frames = clip[: n_frames * frame_len].reshape(n_frames, frame_len)
+        rms = np.sqrt(np.mean(frames ** 2, axis=1))
+        noise_fl = float(np.percentile(rms, 20))
+        peak_rms = float(np.percentile(rms, 95))
+        thr = max(noise_fl * 2.0, peak_rms * 0.12, 0.015)
+        active_idx = np.where(rms >= thr)[0]
+        if len(active_idx) > 0:
+            st = max(0, int(active_idx[0]) * frame_len - 800)
+            en = min(len(clip), (int(active_idx[-1]) + 1) * frame_len + 800)
+            active_seg = clip[st:en]
+            if len(active_seg) >= dur_samples:
+                off = random.randint(0, len(active_seg) - dur_samples)
+                return active_seg[off : off + dur_samples].astype(np.float32)
+            pad_more = dur_samples - len(active_seg)
+            left = max(0, st - pad_more // 2)
+            right = min(len(clip), left + dur_samples)
+            left = max(0, right - dur_samples)
+            return clip[left:right].astype(np.float32)
+
+    off = random.randint(0, len(clip) - dur_samples)
+    return clip[off : off + dur_samples].astype(np.float32)
+
+
+def generate_positive_samples_hybrid(
+    n_samples: int = 3200,
+    neg_context_pool: list[np.ndarray] | None = None,
+) -> int:
     """
-    Sinh 2,500 mẫu Positive kết hợp:
-      • 75% từ giọng đọc Neural tiếng Việt thật (`base_AI_Star_Light_*.mp3`, `base_Star_Light_oi_*.mp3`,
-        `base_Hey_Star_Light_*.mp3`) qua chuỗi Augmentation:
-        Time-Stretch (0.85x–1.15x) + Pitch-Shift (-4..+4 semitones) + RIR (RT60 0.15–0.45s) + SNR [-5, 20] dB.
-      • 25% từ bộ tổng hợp sóng hài Formant + Fricative `/s/` giúp mở rộng biên độ bao phủ âm học.
+    Sinh 3,200 mẫu Positive:
+      • 65% User Voice (`base_user_*` / `base_iphone_*`) + 35% Neural TTS (`edge-tts`).
+      • 3 bối cảnh thời gian trong `ACTIVE_WINDOW_SAMPLES` (1.305s / 129 frames mới nhất):
+        45% random placement, 30% right-aligned hangover, 25% có tiếng nói nền rìa.
+      • Đồng bộ HPF 80 Hz & phân bố nhiễu phòng với tập Negative.
     """
     POS_DIR.mkdir(parents=True, exist_ok=True)
-    base_waveforms = load_real_neural_base_waveforms()
+    for stale in POS_DIR.glob("pos_*.npy"):
+        stale.unlink()
+
+    user_pool, synth_pool = load_positive_base_pools()
+    all_base = user_pool + synth_pool
     t = np.linspace(0.0, WINDOW_SEC, WINDOW_SAMPLES, endpoint=False, dtype=np.float32)
 
-    n_neural = int(n_samples * 0.75) if base_waveforms else 0
     count = 0
+    user_used = 0
+    ctx_embedded_count = 0
 
     for i in range(n_samples):
-        if i < n_neural and base_waveforms:
-            base_wav = random.choice(base_waveforms).copy()
-            # 1. Biến đổi tốc độ (0.85x – 1.15x)
-            stretch = random.uniform(0.85, 1.15)
-            aug = apply_time_stretch(base_wav, stretch)
-            # 2. Dịch cao độ (-3.5 đến +3.5 bán âm)
-            semitones = random.uniform(-3.5, 3.5)
+        if all_base:
+            if user_pool and synth_pool:
+                use_user = random.random() < 0.65
+                base_wav = random.choice(user_pool if use_user else synth_pool).copy()
+                if use_user:
+                    user_used += 1
+                    semitones = random.uniform(-2.0, 2.0)
+                else:
+                    semitones = random.uniform(-3.5, 3.5)
+            elif user_pool:
+                base_wav = random.choice(user_pool).copy()
+                user_used += 1
+                semitones = random.uniform(-2.0, 2.0)
+            else:
+                base_wav = random.choice(synth_pool).copy()
+                semitones = random.uniform(-3.5, 3.5)
+
+            # 1. Biến đổi tốc độ (0.85x – 1.15x) & dịch cao độ
+            aug = apply_time_stretch(base_wav, random.uniform(0.85, 1.15))
             aug = apply_pitch_shift(aug, semitones)
-            # 3. Đặt vào cửa sổ trượt 1.5s và chuẩn hóa biên độ
-            aug = _place_in_window(aug, jitter=True)
-            gain = random.uniform(0.45, 0.98)
+
+            # 2. Đặt vào 129 frames mới nhất theo 3 bối cảnh thời gian
+            r_ctx = random.random()
+            if r_ctx < 0.45:
+                aug, kw_start, kw_end = _place_in_window_with_bounds(
+                    aug, jitter=True, active_samples=ACTIVE_WINDOW_SAMPLES, align_mode="random"
+                )
+            elif r_ctx < 0.75:
+                aug, kw_start, kw_end = _place_in_window_with_bounds(
+                    aug, jitter=True, active_samples=ACTIVE_WINDOW_SAMPLES, align_mode="right"
+                )
+            else:
+                aug, kw_start, kw_end = _place_in_window_with_bounds(
+                    aug, jitter=True, active_samples=ACTIVE_WINDOW_SAMPLES, align_mode="random"
+                )
+                if neg_context_pool:
+                    left_len = max(0, kw_start - 960)
+                    right_len = max(0, WINDOW_SAMPLES - (kw_end + 960))
+                    candidates: list[tuple[int, int]] = []
+                    if left_len >= 3200:
+                        candidates.append((0, left_len))
+                    if right_len >= 3200:
+                        candidates.append((kw_end + 960, right_len))
+                    if candidates:
+                        seg_start, seg_len = random.choice(candidates)
+                        kw_slice = aug[kw_start:kw_end]
+                        kw_rms = float(np.sqrt(np.mean(kw_slice ** 2))) if len(kw_slice) > 0 else 0.1
+                        ctx_raw = _extract_random_active_subclip(random.choice(neg_context_pool), seg_len)
+                        ctx_rms = float(np.sqrt(np.mean(ctx_raw ** 2))) + 1e-6
+                        target_ctx_rms = max(1e-4, kw_rms) * random.uniform(0.30, 0.85)
+                        ctx_scaled = _apply_fade(ctx_raw * (target_ctx_rms / ctx_rms), 320)
+                        aug = aug.copy()
+                        aug[seg_start : seg_start + len(ctx_scaled)] += ctx_scaled
+                        ctx_embedded_count += 1
+
+            # 3. Chuẩn hóa biên độ + RIR + HPF 80 Hz + Nhiễu nền thực tế
+            gain = random.uniform(0.22, 0.98)
             max_v = float(np.max(np.abs(aug))) + 1e-6
             aug = (aug / max_v * gain).astype(np.float32)
-            # 4. Tích chập đáp ứng xung phòng họp (RIR)
-            if random.random() < 0.75:
-                aug = apply_room_impulse_response(aug, rt60=random.uniform(0.15, 0.42))
-            # 5. Trộn nhiễu nền ở mức SNR ∈ [-5, 20] dB
-            snr_db = random.uniform(-5.0, 20.0)
-            audio = add_background_noise(aug, snr_db)
+            if random.random() < 0.70:
+                aug = apply_room_impulse_response(aug, rt60=random.uniform(0.12, 0.38))
+            if random.random() < 0.60:
+                aug = _apply_hpf_80hz(aug)
+            audio = _add_realistic_room_noise(aug)
         else:
             speech_signal = _synthesize_harmonic_wakeword_sample(t)
-            if random.random() < 0.6:
+            if random.random() < 0.60:
                 speech_signal = apply_room_impulse_response(speech_signal, rt60=random.uniform(0.15, 0.38))
-            snr_db = random.uniform(-5.0, 20.0)
-            audio = add_background_noise(speech_signal, snr_db)
+            audio = _add_realistic_room_noise(speech_signal)
 
         np.save(str(POS_DIR / f"pos_{i:05d}.npy"), audio.astype(np.float32))
         count += 1
 
     logger.info(
-        f"[Step 1] ✅ Đã tạo {count} mẫu Positive (Neural TTS Augmented={n_neural}, Harmonic={count - n_neural}) → {POS_DIR}"
+        f"[Step 1] ✅ Đã tạo {count} mẫu Positive (User Voice={user_used}, "
+        f"ContextEmbedded={ctx_embedded_count}, Neural/Fallback={count - user_used}) → {POS_DIR}"
     )
     return count
 
 
-def generate_negative_samples(n_samples: int = 4000) -> int:
+def _sample_negative_speech_window(
+    neg_pool: list[np.ndarray],
+    partial_pos_pool: list[np.ndarray] | None = None,
+) -> np.ndarray:
     """
-    Sinh 4,000 mẫu Negative đa dạng trong môi trường phòng họp thực tế:
-      • Im lặng / nhiễu nền điện tử (silence)
-      • Tiếng quạt gió, điều hòa, máy chiếu (HVAC low-freq noise)
-      • Giọng hội thoại thông thường không chứa từ khóa (speech_other)
-      • Tiếng gõ bàn phím cơ, tiếng click chuột, tiếng vỗ tay (impulse / keyboard)
+    Sinh 1.5s hội thoại Negative theo 4 mẫu streaming thực tế để triệt tiêu shortcut biên im lặng:
+      • 25% Hội thoại kín liên tục 1.5s (wall-to-wall)
+      • 30% Cụm thoại ngắn bao quanh bởi khoảng lặng (0.45–1.25s trong ACTIVE_WINDOW_SAMPLES)
+      • 30% Cắt lát Streaming Onset (15%, right) & Offset (15%, left) (0.25–1.05s)
+      • 15% Hard Negative 1 âm tiết cụt (20–34% đầu hoặc 20–30% cuối của từ khóa dài ≥ 0.65s)
+    """
+    r_mode = random.random()
+    usable_partial = [w for w in (partial_pos_pool or []) if len(w) >= int(0.65 * SAMPLE_RATE)]
+
+    if r_mode < 0.25:
+        pieces: list[np.ndarray] = []
+        total_len = 0
+        while total_len < WINDOW_SAMPLES:
+            clip = random.choice(neg_pool)
+            pieces.append(clip)
+            total_len += len(clip)
+        joined = np.concatenate(pieces) if len(pieces) > 1 else pieces[0].copy()
+        aug = apply_time_stretch(joined, random.uniform(0.85, 1.15))
+        aug = apply_pitch_shift(aug, random.uniform(-2.5, 2.5))
+        win = _place_in_window(aug, jitter=True, active_samples=WINDOW_SAMPLES, align_mode="random")
+    elif r_mode < 0.55:
+        clip = random.choice(neg_pool)
+        dur = random.randint(int(0.45 * SAMPLE_RATE), int(1.25 * SAMPLE_RATE))
+        sub = _apply_fade(_extract_random_active_subclip(clip, dur), 320)
+        aug = apply_time_stretch(sub, random.uniform(0.88, 1.12))
+        aug = apply_pitch_shift(aug, random.uniform(-2.5, 2.5))
+        win = _place_in_window(aug, jitter=True, active_samples=ACTIVE_WINDOW_SAMPLES, align_mode="random")
+    elif r_mode < 0.85:
+        clip = random.choice(neg_pool)
+        dur = random.randint(int(0.25 * SAMPLE_RATE), int(1.05 * SAMPLE_RATE))
+        sub = _apply_fade(_extract_random_active_subclip(clip, dur), 320)
+        aug = apply_time_stretch(sub, random.uniform(0.88, 1.12))
+        aug = apply_pitch_shift(aug, random.uniform(-2.5, 2.5))
+        align = "right" if r_mode < 0.70 else "left"
+        win = _place_in_window(aug, jitter=True, active_samples=ACTIVE_WINDOW_SAMPLES, align_mode=align)
+    else:
+        if usable_partial:
+            src = random.choice(usable_partial)
+            if random.random() < 0.55:
+                max_cut = min(int(0.34 * len(src)), int(0.32 * SAMPLE_RATE))
+                min_cut = min(max_cut, max(1600, int(0.20 * len(src))))
+                cut_len = random.randint(min_cut, max_cut)
+                sub = src[:cut_len].copy()
+            else:
+                max_cut = min(int(0.30 * len(src)), int(0.28 * SAMPLE_RATE))
+                min_cut = min(max_cut, max(1600, int(0.20 * len(src))))
+                cut_len = random.randint(min_cut, max_cut)
+                sub = src[-cut_len:].copy()
+            sub = _apply_fade(sub, 320)
+            aug = apply_time_stretch(sub, random.uniform(0.90, 1.10))
+            aug = apply_pitch_shift(aug, random.uniform(-2.0, 2.0))
+            align = random.choice(["right", "left", "random"])
+            win = _place_in_window(aug, jitter=True, active_samples=ACTIVE_WINDOW_SAMPLES, align_mode=align)
+        else:
+            clip = random.choice(neg_pool)
+            dur = random.randint(int(0.25 * SAMPLE_RATE), int(0.95 * SAMPLE_RATE))
+            sub = _apply_fade(_extract_random_active_subclip(clip, dur), 320)
+            aug = apply_time_stretch(sub, random.uniform(0.88, 1.12))
+            aug = apply_pitch_shift(aug, random.uniform(-2.5, 2.5))
+            win = _place_in_window(aug, jitter=True, active_samples=ACTIVE_WINDOW_SAMPLES, align_mode="right")
+
+    gain = random.uniform(0.22, 0.98)
+    max_v = float(np.max(np.abs(win))) + 1e-6
+    win = (win / max_v * gain).astype(np.float32)
+    if random.random() < 0.65:
+        win = apply_room_impulse_response(win, rt60=random.uniform(0.12, 0.38))
+    if random.random() < 0.60:
+        win = _apply_hpf_80hz(win)
+    return _add_realistic_room_noise(win)
+
+
+def generate_negative_samples(
+    n_samples: int = 5200,
+    partial_pos_pool: list[np.ndarray] | None = None,
+) -> int:
+    """
+    Sinh 5,200 mẫu Negative đa dạng (74% hội thoại tiếng Việt streaming thật để diệt False Positive):
+      • 74% Giọng hội thoại tiếng Việt thật không chứa từ khóa (60% User Voice + 40% Kokoro)
+      • 10% Im lặng / nhiễu hiss nền (cả cực tĩnh & AGC boost)
+      • 8%  Tiếng quạt gió, điều hòa, máy chiếu (noise)
+      • 8%  Tiếng gõ bàn phím cơ, tiếng click chuột, chạm nút Stop
     """
     NEG_DIR.mkdir(parents=True, exist_ok=True)
+    for stale in NEG_DIR.glob("neg_*.npy"):
+        stale.unlink()
+
+    user_neg_pool, tts_neg_pool = load_negative_base_pools()
     count = 0
+    real_speech_count = 0
     t = np.linspace(0.0, WINDOW_SEC, WINDOW_SAMPLES, endpoint=False, dtype=np.float32)
 
     for i in range(n_samples):
-        sample_type = random.choice(["silence", "noise", "speech_other", "keyboard"])
+        r = random.random()
+        if r < 0.74:
+            sample_type = "speech_other"
+        elif r < 0.84:
+            sample_type = "silence"
+        elif r < 0.92:
+            sample_type = "noise"
+        else:
+            sample_type = "keyboard"
 
         if sample_type == "silence":
-            audio = np.random.normal(0.0, random.uniform(0.001, 0.015), WINDOW_SAMPLES)
+            std_val = random.uniform(0.0002, 0.008) if random.random() < 0.50 else random.uniform(0.015, 0.09)
+            audio = np.random.normal(0.0, std_val, WINDOW_SAMPLES)
         elif sample_type == "noise":
             freqs = [random.uniform(25.0, 240.0) for _ in range(3)]
             audio = sum(
@@ -380,29 +906,45 @@ def generate_negative_samples(n_samples: int = 4000) -> int:
                 for f in freqs
             ) + np.random.normal(0.0, random.uniform(0.01, 0.05), WINDOW_SAMPLES)
         elif sample_type == "speech_other":
-            # Giọng nói hội thoại 1–2 âm tiết hoặc câu nói đều, khác cấu trúc 3 âm tiết của wake-word
-            f0 = random.uniform(85.0, 255.0)
-            audio = (
-                0.30 * np.sin(2.0 * np.pi * f0 * t + random.uniform(0.0, np.pi))
-                + 0.20 * np.sin(2.0 * np.pi * f0 * 1.5 * t)
-                + 0.06 * np.random.normal(0.0, 1.0, WINDOW_SAMPLES)
-            )
-            onset = random.uniform(0.05, 0.85)
-            dur = random.uniform(0.12, 0.45)
-            mask = (t >= onset) & (t <= onset + dur)
-            audio[~mask] *= 0.03
+            if user_neg_pool and tts_neg_pool:
+                chosen_pool = user_neg_pool if random.random() < 0.60 else tts_neg_pool
+                audio = _sample_negative_speech_window(chosen_pool, partial_pos_pool=partial_pos_pool)
+                real_speech_count += 1
+            elif user_neg_pool or tts_neg_pool:
+                audio = _sample_negative_speech_window(
+                    user_neg_pool or tts_neg_pool, partial_pos_pool=partial_pos_pool
+                )
+                real_speech_count += 1
+            else:
+                f0 = random.uniform(85.0, 255.0)
+                audio = (
+                    0.30 * np.sin(2.0 * np.pi * f0 * t + random.uniform(0.0, np.pi))
+                    + 0.20 * np.sin(2.0 * np.pi * f0 * 1.5 * t)
+                    + 0.06 * np.random.normal(0.0, 1.0, WINDOW_SAMPLES)
+                )
+                onset = random.uniform(0.05, 0.85)
+                dur = random.uniform(0.12, 0.45)
+                mask = (t >= onset) & (t <= onset + dur)
+                audio[~mask] *= 0.03
         else:
             audio = np.random.normal(0.0, 0.008, WINDOW_SAMPLES)
-            n_clicks = random.randint(1, 6)
-            for _ in range(n_clicks):
-                pos = random.randint(0, WINDOW_SAMPLES - 60)
-                audio[pos : pos + 60] += np.random.uniform(-0.35, 0.35, 60)
+            if random.random() < 0.55:
+                n_clicks = random.randint(1, 6)
+                for _ in range(n_clicks):
+                    pos = random.randint(0, WINDOW_SAMPLES - 60)
+                    audio[pos : pos + 60] += np.random.uniform(-0.35, 0.35, 60)
+            else:
+                edge_len = random.randint(int(0.05 * SAMPLE_RATE), int(0.16 * SAMPLE_RATE))
+                pos = random.randint(0, 800) if random.random() < 0.5 else random.randint(WINDOW_SAMPLES - edge_len - 800, WINDOW_SAMPLES - edge_len)
+                audio[pos : pos + edge_len] += np.random.uniform(-0.45, 0.45, edge_len)
 
         audio = np.clip(audio, -1.0, 1.0).astype(np.float32)
         np.save(str(NEG_DIR / f"neg_{i:05d}.npy"), audio)
         count += 1
 
-    logger.info(f"[Step 2] ✅ Đã tạo {count} mẫu Negative → {NEG_DIR}")
+    logger.info(
+        f"[Step 2] ✅ Đã tạo {count} mẫu Negative (Real Speech={real_speech_count}) → {NEG_DIR}"
+    )
     return count
 
 
@@ -448,7 +990,7 @@ def compute_log_mel_spectrogram(audio: np.ndarray) -> np.ndarray:
     """
     Tính Log-Mel Spectrogram 80 dải vector hóa theo công thức spec §3.1:
         X_t = log(M_mel · |STFT(s(t))|² + 1e-6)
-    Output shape: (N_FRAMES, N_MELS) = (148, 80)
+    Output shape: (N_FRAMES, N_MELS) = (129, 80), luôn lấy 129 frames mới nhất.
     """
     audio_f32 = np.asarray(audio, dtype=np.float32)
     if len(audio_f32) < WINDOW_SAMPLES:
@@ -464,7 +1006,7 @@ def compute_log_mel_spectrogram(audio: np.ndarray) -> np.ndarray:
     if len(log_mel) < N_FRAMES:
         log_mel = np.pad(log_mel, ((0, N_FRAMES - len(log_mel)), (0, 0)))
     else:
-        log_mel = log_mel[:N_FRAMES]
+        log_mel = log_mel[-N_FRAMES:]
 
     return log_mel
 
@@ -631,14 +1173,15 @@ def build_kws_model():
 def train_kws_model(
     X: np.ndarray,
     y: np.ndarray,
-    num_epochs: int = 8,
+    num_epochs: int = 16,
     batch_size: int = 64,
-    lr: float = 1e-3,
+    lr: float = 1.2e-3,
 ):
-    """Train KWS classifier với Binary Cross-Entropy Loss."""
+    """Train KWS classifier với BCE Loss, AdamW, Cosine Annealing & SpecAugment."""
     import torch as _torch
     from torch import nn
-    from torch.optim import Adam
+    from torch.optim import AdamW
+    from torch.optim.lr_scheduler import CosineAnnealingLR
     from torch.utils.data import DataLoader, TensorDataset
 
     torch: Any = _torch
@@ -658,21 +1201,33 @@ def train_kws_model(
     KWSModel = build_kws_model()
     model = KWSModel().to(device)
 
-    optimizer = Adam(model.parameters(), lr=lr)
+    optimizer = AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
+    scheduler = CosineAnnealingLR(optimizer, T_max=num_epochs, eta_min=1e-4)
     criterion = nn.BCELoss()
     best_val_acc = 0.0
+    best_score = -1.0
 
     for epoch in range(num_epochs):
         model.train()
         train_loss = 0.0
         for xb, yb in train_dl:
             xb, yb = xb.to(device), yb.to(device)
+            if random.random() < 0.40:
+                xb = xb.clone()
+                fill_val = xb.mean()
+                t_w = random.randint(2, 8)
+                t0 = random.randint(0, max(0, xb.shape[1] - t_w))
+                xb[:, t0 : t0 + t_w, :] = fill_val
+                f_w = random.randint(2, 8)
+                f0 = random.randint(0, max(0, xb.shape[2] - f_w))
+                xb[:, :, f0 : f0 + f_w] = fill_val
             pred = model(xb)
             loss = criterion(pred, yb)
             optimizer.zero_grad()
             loss.backward()
             optimizer.step()
             train_loss += loss.item()
+        scheduler.step()
 
         model.eval()
         val_preds, val_targets = [], []
@@ -692,22 +1247,33 @@ def train_kws_model(
         fp = sum(p == 1 and t == 0 for p, t in zip(val_preds, val_targets))
         neg_total = sum(t == 0 for t in val_targets)
         far_rate = fp / max(neg_total, 1)
+        comp_score = val_acc - 0.75 * far_rate
 
         logger.info(
             f"[Epoch {epoch+1:02d}/{num_epochs}] Loss={avg_loss:.4f} | "
             f"Val Acc={val_acc:.4f} | TPR={tpr:.4f} (KPI≥0.962) | FPR={far_rate:.4f}"
         )
 
-        if val_acc >= best_val_acc:
+        if comp_score >= best_score:
+            best_score = comp_score
             best_val_acc = val_acc
             DATA_DIR.mkdir(parents=True, exist_ok=True)
             torch.save(model.state_dict(), CHECKPOINT)
 
-        if avg_loss < 0.005 and val_acc >= 0.992 and tpr >= 0.985:
-            logger.info(f"[Early Stop] Loss={avg_loss:.4f}, Val Acc={val_acc:.4f}, TPR={tpr:.4f} đã hội tụ xuất sắc!")
+        if (
+            epoch >= 9
+            and avg_loss < 0.012
+            and val_acc >= 0.992
+            and tpr >= 0.980
+            and far_rate <= 0.005
+        ):
+            logger.info(
+                f"[Early Stop] Epoch {epoch+1:02d}: Loss={avg_loss:.4f}, Val Acc={val_acc:.4f}, "
+                f"TPR={tpr:.4f}, FPR={far_rate:.4f} đã hội tụ xuất sắc!"
+            )
             break
 
-    logger.info(f"[Train KWS] ✅ Best Val Acc: {best_val_acc:.4f}")
+    logger.info(f"[Train KWS] ✅ Best Val Acc: {best_val_acc:.4f} (Score={best_score:.4f})")
     model.load_state_dict(torch.load(CHECKPOINT, map_location=device))
     return model
 
@@ -770,8 +1336,55 @@ def quantize_kws_int8(onnx_fp32: Path, onnx_int8: Path):
 # STEP 6: Validate Latency & Real Neural Voice Sensitivity
 # ─────────────────────────────────────────────────────────────────────────────
 
+def _run_streaming_clip_check(
+    m1: Any,
+    m2: Any,
+    audio_path: Path,
+) -> tuple[bool, float]:
+    """Chạy giả lập streaming từng khung 32ms qua Module 1 (HPF+AGC+SileroVAD) → Module 2."""
+    raw = wav_to_float32(audio_path, trim_silence=False)
+    if len(raw) == 0:
+        return False, 0.0
+
+    stream = np.concatenate(
+        [
+            np.zeros(int(0.6 * SAMPLE_RATE), dtype=np.float32),
+            raw,
+            np.zeros(int(0.8 * SAMPLE_RATE), dtype=np.float32),
+        ]
+    )
+    m1.vad_is_open = False
+    m1.hangover_counter = 0
+    m1.reset_hpf_state()
+    if getattr(m1, "_vad_model", None) is not None and hasattr(m1._vad_model, "reset_states"):
+        m1._vad_model.reset_states()
+
+    m2.reset_audio_buffer()
+    m2.reset_prob_history()
+    m2.cooldown_counter = 0
+
+    triggered = False
+    max_smoothed = 0.0
+    for i in range(0, len(stream) - 512 + 1, 512):
+        chunk = stream[i : i + 512]
+        cleaned, is_sp = m1.process_stream_chunk(chunk)
+        if not is_sp:
+            m2.audio_buffer.extend(cleaned.astype(np.float64).tolist())
+            if m2.cooldown_counter > 0:
+                m2.cooldown_counter -= 1
+            m2.prob_history.append(0.0)
+            continue
+        trig, sm = m2.process_speech_frame(cleaned)
+        if sm > max_smoothed:
+            max_smoothed = sm
+        if trig:
+            triggered = True
+
+    return triggered, max_smoothed
+
+
 def validate_kws_latency_and_accuracy(onnx_path: Path):
-    """Kiểm tra latency ≤ 3.5ms/frame và độ nhạy trên mẫu giọng đọc Neural thật."""
+    """Kiểm tra latency ≤ 3.5ms/frame, độ nhạy tĩnh & streaming thực tế Module 1 → Module 2."""
     import onnxruntime as ort  # type: ignore
 
     opts = ort.SessionOptions()
@@ -797,10 +1410,55 @@ def validate_kws_latency_and_accuracy(onnx_path: Path):
     avg_lat = float(np.mean(latencies))
     kpi_ok = avg_lat <= 3.5
 
-    # Kiểm tra xác suất dự đoán trên mẫu giọng đọc Neural thật vs mẫu Im lặng
+    # Kiểm tra tĩnh trên giọng thật Laptop, iPhone, Negative thực tế & Im lặng
+    laptop_paths = sorted(POS_DIR.glob("base_user_*.wav"))
+    laptop_probs: list[float] = []
+    for p in laptop_paths:
+        w = wav_to_float32(p, trim_silence=True)
+        if len(w) >= int(0.3 * SAMPLE_RATE):
+            win = _place_in_window(
+                w, jitter=False, active_samples=ACTIVE_WINDOW_SAMPLES, align_mode="center"
+            )
+            feat = compute_log_mel_spectrogram(win)[np.newaxis, :, :]
+            laptop_probs.append(float(np.asarray(session.run(None, {in_name: feat})[0]).flat[0]))
+
+    iphone_paths = sorted(POS_DIR.glob("base_iphone_*.*"))
+    iphone_probs: list[float] = []
+    for p in iphone_paths:
+        w = wav_to_float32(p, trim_silence=True)
+        if len(w) >= int(0.3 * SAMPLE_RATE):
+            win = _place_in_window(
+                w, jitter=False, active_samples=ACTIVE_WINDOW_SAMPLES, align_mode="center"
+            )
+            feat = compute_log_mel_spectrogram(win)[np.newaxis, :, :]
+            iphone_probs.append(float(np.asarray(session.run(None, {in_name: feat})[0]).flat[0]))
+
+    neg_paths = sorted(
+        list(NEG_DIR.glob("base_user_neg_*.wav")) + list(NEG_DIR.glob("base_iphone_neg_*.*"))
+    )
+    neg_win_probs: list[float] = []
+    neg_fp = 0
+    neg_step = int(0.25 * SAMPLE_RATE)
+    for p in neg_paths:
+        w = wav_to_float32(p, trim_silence=False)
+        for off in range(0, max(1, len(w) - WINDOW_SAMPLES + 1), neg_step):
+            win = _place_in_window(
+                w[off : off + WINDOW_SAMPLES],
+                jitter=False,
+                active_samples=WINDOW_SAMPLES,
+                align_mode="center",
+            )
+            feat = compute_log_mel_spectrogram(win)[np.newaxis, :, :]
+            pr = float(np.asarray(session.run(None, {in_name: feat})[0]).flat[0])
+            neg_win_probs.append(pr)
+            if pr >= 0.75:
+                neg_fp += 1
+
     base_wavs = load_real_neural_base_waveforms()
     if base_wavs:
-        pos_wav = _place_in_window(base_wavs[0], jitter=False)
+        pos_wav = _place_in_window(
+            base_wavs[0], jitter=False, active_samples=ACTIVE_WINDOW_SAMPLES, align_mode="center"
+        )
         pos_feat = compute_log_mel_spectrogram(pos_wav)[np.newaxis, :, :]
         pos_prob = float(np.asarray(session.run(None, {in_name: pos_feat})[0]).flat[0])
     else:
@@ -812,7 +1470,72 @@ def validate_kws_latency_and_accuracy(onnx_path: Path):
 
     logger.info(f"\n[Validate KWS] Avg Latency        : {avg_lat:.3f} ms  (KPI ≤ 3.5ms)")
     logger.info(f"[Validate KWS] Real Neural Prob   : {pos_prob:.4f} (expect ≥ 0.75)")
+    if laptop_probs:
+        pass_lap = sum(pr >= 0.75 for pr in laptop_probs)
+        logger.info(
+            f"[Validate KWS] Laptop User Pos    : {pass_lap}/{len(laptop_probs)} >= 0.75 "
+            f"(mean={float(np.mean(laptop_probs)):.4f}, min={min(laptop_probs):.4f})"
+        )
+    if iphone_probs:
+        pass_iph = sum(pr >= 0.75 for pr in iphone_probs)
+        logger.info(
+            f"[Validate KWS] iPhone User Pos    : {pass_iph}/{len(iphone_probs)} >= 0.75 "
+            f"(mean={float(np.mean(iphone_probs)):.4f}, min={min(iphone_probs):.4f})"
+        )
+    if neg_win_probs:
+        logger.info(
+            f"[Validate KWS] User Neg Windows   : {neg_fp}/{len(neg_win_probs)} FP (>=0.75) "
+            f"(mean={float(np.mean(neg_win_probs)):.4f}, max={max(neg_win_probs):.4f})"
+        )
     logger.info(f"[Validate KWS] Silence Noise Prob : {neg_prob:.4f} (expect < 0.10)")
+
+    # Kiểm chứng Real-Time Streaming (Module 1 HPF+AGC+SileroVAD -> Module 2 6-frame smoothing)
+    try:
+        if str(BASE_DIR) not in sys.path:
+            sys.path.insert(0, str(BASE_DIR))
+        from src.module1_audio.enhancer import Module1AudioPreprocessor  # type: ignore
+        from src.module2_wakeword.detector import Module2WakeWordDetector  # type: ignore
+
+        m1 = Module1AudioPreprocessor(enable_deepfilter=False)
+        m1._load_silero_vad()
+        Module2WakeWordDetector._SESSION_CACHE.clear()
+        m2 = Module2WakeWordDetector(model_path=str(onnx_path), threshold=0.75)
+
+        if laptop_paths:
+            lap_stream = [(p.name, *_run_streaming_clip_check(m1, m2, p)) for p in laptop_paths]
+            lap_hits = sum(1 for _, trig, _ in lap_stream if trig)
+            lap_peaks = [pk for _, _, pk in lap_stream]
+            lap_miss = [f"{n}({pk:.3f})" for n, trig, pk in lap_stream if not trig]
+            logger.info(
+                f"[Stream Valid] Laptop Stream Pos  : {lap_hits}/{len(lap_stream)} "
+                f"(mean_peak={float(np.mean(lap_peaks)):.4f}, min_peak={min(lap_peaks):.4f})"
+                + (f" | Miss: {', '.join(lap_miss)}" if lap_miss else "")
+            )
+
+        if iphone_paths:
+            iph_stream = [(p.name, *_run_streaming_clip_check(m1, m2, p)) for p in iphone_paths]
+            iph_hits = sum(1 for _, trig, _ in iph_stream if trig)
+            iph_peaks = [pk for _, _, pk in iph_stream]
+            iph_miss = [f"{n}({pk:.3f})" for n, trig, pk in iph_stream if not trig]
+            logger.info(
+                f"[Stream Valid] iPhone Stream Pos  : {iph_hits}/{len(iph_stream)} "
+                f"(mean_peak={float(np.mean(iph_peaks)):.4f}, min_peak={min(iph_peaks):.4f})"
+                + (f" | Miss: {', '.join(iph_miss)}" if iph_miss else "")
+            )
+
+        if neg_paths:
+            neg_stream = [(p.name, *_run_streaming_clip_check(m1, m2, p)) for p in neg_paths]
+            neg_fps = sum(1 for _, trig, _ in neg_stream if trig)
+            neg_peaks = [pk for _, _, pk in neg_stream]
+            neg_bad = [f"{n}({pk:.3f})" for n, trig, pk in neg_stream if trig]
+            logger.info(
+                f"[Stream Valid] Real Neg Stream FP : {neg_fps}/{len(neg_stream)} "
+                f"(mean_peak={float(np.mean(neg_peaks)):.4f}, max_peak={max(neg_peaks):.4f})"
+                + (f" | FP: {', '.join(neg_bad)}" if neg_bad else "")
+            )
+    except Exception as exc:
+        logger.warning(f"[Stream Valid] Không thể chạy streaming check: {exc}")
+
     logger.info(f"[Validate KWS] {'✅ ĐẠT KPI' if kpi_ok else '❌ KHÔNG ĐẠT KPI'}")
     return kpi_ok, avg_lat
 
@@ -829,26 +1552,34 @@ def run_training_pipeline(force_regenerate: bool = True) -> None:
 
     start_total = time.time()
 
-    # STEP 1: Sinh positive samples từ giọng đọc Neural thật + Augmentation
+    user_neg_pool, tts_neg_pool = load_negative_base_pools()
+    neg_context_pool = user_neg_pool + tts_neg_pool
+    user_pos_pool, synth_pos_pool = load_positive_base_pools()
+    partial_pos_pool = user_pos_pool + synth_pos_pool
+
+    # STEP 1: Sinh positive samples từ giọng đọc thật + Neural TTS + Augmentation
     pos_files = list(POS_DIR.glob("pos_*.npy"))
-    if not force_regenerate and len(pos_files) >= 2000:
+    if not force_regenerate and len(pos_files) >= 3200:
         logger.info(f"[Step 1] Sử dụng lại {len(pos_files)} positive samples có sẵn.")
         n_pos = len(pos_files)
     else:
-        logger.info("\n[Step 1] Sinh positive samples từ giọng đọc Neural tiếng Việt + Augmentation...")
-        n_pos = generate_positive_samples_hybrid(n_samples=2500)
+        logger.info("\n[Step 1] Sinh 3,200 positive samples từ giọng thật + Neural TTS + Context Mixing...")
+        n_pos = generate_positive_samples_hybrid(n_samples=3200, neg_context_pool=neg_context_pool)
 
     # STEP 2: Sinh negative samples
     neg_files = list(NEG_DIR.glob("neg_*.npy"))
-    if not force_regenerate and len(neg_files) >= 4000:
+    if not force_regenerate and len(neg_files) >= 5200:
         logger.info(f"[Step 2] Sử dụng lại {len(neg_files)} negative samples có sẵn.")
         _n_neg = len(neg_files)
     else:
-        logger.info("\n[Step 2] Sinh negative samples (noise + other speech + keyboard)...")
-        _n_neg = generate_negative_samples(n_samples=min(n_pos * 2, 4000))
+        logger.info("\n[Step 2] Sinh 5,200 negative samples (74% hội thoại streaming + âm tiết cụt + noise)...")
+        _n_neg = generate_negative_samples(
+            n_samples=max(n_pos, 5200),
+            partial_pos_pool=partial_pos_pool,
+        )
 
     # STEP 3: Build feature dataset
-    logger.info("\n[Step 3] Tính Log-Mel Spectrogram features (80 dải Mel, 148 frames)...")
+    logger.info("\n[Step 3] Tính Log-Mel Spectrogram features (80 dải Mel, 129 frames mới nhất)...")
     X, y = build_feature_dataset(POS_DIR, NEG_DIR)
 
     if len(X) == 0:
@@ -859,7 +1590,7 @@ def run_training_pipeline(force_regenerate: bool = True) -> None:
     num_pos = int(y.sum())
     num_neg = len(y) - num_pos
     logger.info(f"\n[Step 4] Training KWS model ({num_pos} pos, {num_neg} neg)...")
-    model = train_kws_model(X, y, num_epochs=8, batch_size=64, lr=1e-3)
+    model = train_kws_model(X, y, num_epochs=16, batch_size=64, lr=1.2e-3)
 
     # STEP 5: Export ONNX
     logger.info("\n[Step 5] Export ONNX float32...")

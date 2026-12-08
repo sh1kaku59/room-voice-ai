@@ -70,6 +70,7 @@ def check_model_inventory() -> dict[str, dict[str, Any]]:
     """Kiểm tra trạng thái hiện diện và kích thước của toàn bộ các mô hình trong dự án."""
     wakeword_path = Path(settings.WAKEWORD_MODEL_PATH)
     asr_bin_path = Path(settings.ASR_MODEL_PATH) / "model.bin"
+    asr_tokenizer_path = Path(settings.ASR_MODEL_PATH) / "tokenizer.json"
     nlu_path = Path(settings.NLU_MODEL_PATH)
     nlu_vocab_path = Path(settings.NLU_TOKENIZER_PATH) / "vocab.txt"
     llm_gguf_path = Path(settings.LLM_MODEL_PATH) / settings.LLM_MODEL_FILE
@@ -87,7 +88,7 @@ def check_model_inventory() -> dict[str, dict[str, Any]]:
         },
         "Module 3 (PhoWhisper-small CTranslate2)": {
             "path": str(asr_bin_path),
-            "exists": asr_bin_path.exists() and asr_bin_path.stat().st_size > 0,
+            "exists": asr_bin_path.exists() and asr_bin_path.stat().st_size > 0 and asr_tokenizer_path.exists(),
             "size_mb": round(asr_bin_path.stat().st_size / (1024 * 1024), 2) if asr_bin_path.exists() else 0.0,
             "device": f"CUDA (~{settings.VRAM_ASR_MB} MB VRAM)",
         },

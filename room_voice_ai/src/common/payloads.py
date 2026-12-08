@@ -151,3 +151,4 @@ class OutputPayload(BasePayload):
     audio_bytes: bytes  = b""    # TTS audio PCM
     tts_done: bool      = False
     display_markdown: str = ""
+    remaining_playback_sec: float | None = None

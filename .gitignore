@@ -45,6 +45,8 @@ room_voice_ai/models/kokoro_tts/*.onnx
 
 # 6. Database, Raw training cache & Runtime logs
 *.db
+*.db-shm
+*.db-wal
 *.sqlite
 *.sqlite3
 *.log
@@ -53,6 +55,7 @@ room_voice_ai/models/kokoro_tts/*.onnx
 *.npz
 data/
 room_voice_ai/data/
+room_voice_demo/data/
 # 7. Release Staging & Scratch
 hf_model_release/
 scratch/
